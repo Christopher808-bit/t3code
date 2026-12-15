@@ -2,6 +2,7 @@ import {
   ISSUE_SUMMARY_BATCH_LIMIT,
   WS_METHODS,
   type EnvironmentId,
+  type ExecutionEnvironmentCapabilities,
   type IssueAssigneeCandidate,
   type IssueCandidates,
   type IssueComment,
@@ -14,6 +15,7 @@ import {
   type IssueListResult,
   type IssueRef,
   type IssueSummary,
+  type IssueTrackerKind,
   type IssueCandidatesInput,
 } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
@@ -39,6 +41,18 @@ import { currentSession, request, requestInSession } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
 type IssueTarget = { readonly environmentId: EnvironmentId; readonly input: IssueRef };
+
+const hasIssueSummaries = (tracker: IssueTrackerKind) =>
+  tracker === "gitlab" || tracker === "github";
+
+/** Whether this environment reads the tracker's linked issues through `issues.summaries`. */
+export const readsIssueSummaries = (
+  capabilities: ExecutionEnvironmentCapabilities | undefined,
+  tracker: IssueTrackerKind,
+) =>
+  tracker === "gitlab"
+    ? capabilities?.gitLabIssueSummaries === true
+    : tracker === "github" && capabilities?.gitHubIssueSummaries === true;
 
 class IssueSummaryRequest extends Request.Class<
   {
@@ -311,15 +325,17 @@ export function createIssueEnvironmentAtoms<R, E>(
       const { session, supervisor } = entries[0].request;
       // Mounted badges can reconnect before the sidebar sees the replacement server's config.
       const config = yield* Effect.exit(session.initialConfig);
-      if (
-        Exit.isFailure(config) ||
-        config.value.environment.capabilities.gitLabIssueSummaries !== true
-      ) {
-        const unavailable = Exit.map(config, () => null);
-        for (const entry of entries) entry.completeUnsafe(unavailable);
-        return;
+      const capabilities = Exit.isSuccess(config)
+        ? config.value.environment.capabilities
+        : undefined;
+      const unavailable = Exit.map(config, () => null);
+      const readable = entries.filter(({ request }) =>
+        readsIssueSummaries(capabilities, request.ref.tracker),
+      );
+      for (const entry of entries) {
+        if (!readable.includes(entry)) entry.completeUnsafe(unavailable);
       }
-      const groups = Arr.groupBy(entries, ({ request: { ref } }) =>
+      const groups = Arr.groupBy(readable, ({ request: { ref } }) =>
         JSON.stringify([ref.projectId, ref.tracker, ref.host, ref.scope]),
       );
       yield* Effect.forEach(
@@ -358,7 +374,7 @@ export function createIssueEnvironmentAtoms<R, E>(
     label: "environment-data:issues:detail",
     onAnswer: (target: IssueTarget, issue: IssueDetail, registry) =>
       Effect.sync(() => {
-        if (target.input.tracker !== "gitlab") return;
+        if (!hasIssueSummaries(target.input.tracker)) return;
         // Refresh an existing badge when the panel sees a change. A detail read alone
         // must not start a summary request (including on older environments).
         const linked = summary({
@@ -406,7 +422,7 @@ export function createIssueEnvironmentAtoms<R, E>(
     Effect.sync(() => {
       const target = { environmentId, input: detailRef(input) };
       registry.refresh(detail(target));
-      if (input.tracker === "gitlab") registry.refresh(summary(target));
+      if (hasIssueSummaries(input.tracker)) registry.refresh(summary(target));
     });
   const linkedThreadSignals = createLinkedThreadRefreshesAtomFamily(runtime);
   type ListRequest = ReturnType<typeof request<typeof WS_METHODS.issuesList>>;
