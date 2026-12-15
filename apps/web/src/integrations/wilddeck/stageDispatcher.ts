@@ -1,0 +1,763 @@
+/* oxlint-disable t3code/no-untranslated-copy -- WildDeck specialist prompts and diagnostic labels are domain-specific English payloads. */
+import {
+  findProjectByPath,
+  inferProjectTitleFromPath,
+} from "@t3tools/client-runtime/state/projects";
+import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import {
+  AuthOrchestrationOperateScope,
+  ProviderInstanceId,
+  type EnvironmentId,
+  type ModelSelection,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
+
+import { newMessageId, newProjectId, newThreadId } from "~/lib/utils";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { readProjects, waitForProject } from "~/state/entities";
+import { readEnvironmentProviders, readPrimaryEnvironmentId } from "~/state/environments";
+import { environmentSummaries } from "~/state/presentation";
+import { projectEnvironment } from "~/state/projects";
+import { readEnvironmentScope } from "~/state/session";
+import { environmentThreadStateAtom, threadEnvironment } from "~/state/threads";
+import {
+  STAGE_DEPENDENCIES,
+  STAGE_MODEL_MATRIX,
+  WILDDECK_WORKSPACE_ROOT,
+  type ActiveStageRunInfo,
+  type ChatEntry,
+  type HostToCreatureMessage,
+  type ModelRouteSpec,
+  type StageChatSendPayload,
+  type StageDispatchPayload,
+  type StageId,
+  type StylePack,
+} from "./contract";
+import {
+  getBoundStageThreadRef,
+  makeSubAssetBindKey,
+  useCreatureShellStore,
+} from "./creatureShellStore";
+
+type HostEventMessage = {
+  [K in HostToCreatureMessage["type"]]: Omit<
+    Extract<HostToCreatureMessage, { type: K }>,
+    "payload"
+  > & {
+    payload: Omit<Extract<HostToCreatureMessage, { type: K }>["payload"], "bridgeNonce">;
+  };
+}[HostToCreatureMessage["type"]];
+
+type HostListener = (msg: HostEventMessage) => void;
+
+type RunKey = string;
+
+function makeRunKey(creatureSlug: string, stageId: StageId, subAssetKey?: string): RunKey {
+  return subAssetKey
+    ? makeSubAssetBindKey(creatureSlug, stageId, subAssetKey)
+    : `${creatureSlug}::${stageId}`;
+}
+
+function isRunActive(status: OrchestrationV2Run["status"]): boolean {
+  return (
+    status === "preparing" ||
+    status === "queued" ||
+    status === "starting" ||
+    status === "running" ||
+    status === "waiting"
+  );
+}
+
+function isRunTerminal(status: OrchestrationV2Run["status"]): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted" ||
+    status === "rolled_back"
+  );
+}
+
+function formatRuleValue(value: string | Record<string, unknown> | undefined): string {
+  if (typeof value === "string" && value.trim().length > 0) return value;
+  if (value && typeof value === "object") return JSON.stringify(value);
+  return "unspecified";
+}
+
+function formatToolItemContent(
+  item: OrchestrationV2TurnItem,
+): { toolName: string; content: string } | null {
+  switch (item.type) {
+    case "command_execution": {
+      const output = item.output ? `\n${item.output.slice(0, 1200)}` : "";
+      const exitSuffix = item.exitCode !== undefined ? ` (exit ${item.exitCode})` : "";
+      return {
+        toolName: "command",
+        content: `[command${exitSuffix}] ${item.input}${output}`.trim(),
+      };
+    }
+    case "file_change":
+      return {
+        toolName: "file_change",
+        content: `[file_change] ${item.fileName}`,
+      };
+    case "dynamic_tool": {
+      const name = item.toolName ?? "tool";
+      const summary =
+        typeof item.output === "string"
+          ? item.output.slice(0, 800)
+          : item.output !== undefined
+            ? JSON.stringify(item.output).slice(0, 800)
+            : "";
+      return {
+        toolName: name,
+        content: `[${name}] ${summary}`.trim(),
+      };
+    }
+    case "file_search":
+      return {
+        toolName: "file_search",
+        content: `[file_search] ${item.pattern ?? ""}`.trim(),
+      };
+    case "web_search":
+      return {
+        toolName: "web_search",
+        content: `[web_search] ${(item.patterns ?? []).join(", ")}`.trim(),
+      };
+    default:
+      return null;
+  }
+}
+
+class StageDispatcher {
+  private readonly listenersBySlug = new Map<string, Set<HostListener>>();
+  private readonly activeRuns = new Map<RunKey, ActiveStageRunInfo & { creatureSlug: string }>();
+  private readonly mirrorCleanups = new Map<string, () => void>();
+  private readonly suppressedBridgeMessageIds = new Set<string>();
+  private readonly boundEnvironmentsByThreadId = new Map<string, EnvironmentId>();
+
+  public subscribeCreatureEvents(creatureSlug: string, listener: HostListener): () => void {
+    let set = this.listenersBySlug.get(creatureSlug);
+    if (!set) {
+      set = new Set();
+      this.listenersBySlug.set(creatureSlug, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set?.size === 0) {
+        this.listenersBySlug.delete(creatureSlug);
+      }
+    };
+  }
+
+  public getActiveRuns(creatureSlug: string): ActiveStageRunInfo[] {
+    const results: ActiveStageRunInfo[] = [];
+    for (const run of this.activeRuns.values()) {
+      if (run.creatureSlug === creatureSlug) {
+        const { creatureSlug: _slug, ...info } = run;
+        results.push(info);
+      }
+    }
+    return results;
+  }
+
+  public resolveModelRoute(stageId: StageId, override?: string): ModelRouteSpec {
+    const base = STAGE_MODEL_MATRIX[stageId];
+    if (!override) return base;
+    return {
+      ...base,
+      model: override,
+    };
+  }
+
+  private emitToPane(creatureSlug: string, msg: HostEventMessage): void {
+    for (const listener of this.listenersBySlug.get(creatureSlug) ?? []) {
+      listener(msg);
+    }
+  }
+
+  private resolveTargetEnvironmentId(): EnvironmentId {
+    const primary = readPrimaryEnvironmentId();
+    const connected = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
+    const chosen =
+      (primary && connected.includes(primary) ? primary : null) ?? connected[0] ?? primary;
+    if (!chosen) {
+      throw new Error("No connected T3 environment available to launch specialist threads.");
+    }
+    if (!readEnvironmentScope(chosen, AuthOrchestrationOperateScope)) {
+      throw new Error("Current T3 connection lacks orchestration operate permission.");
+    }
+    return chosen;
+  }
+
+  private async resolveWildDeckProjectId(environmentId: EnvironmentId): Promise<ProjectId> {
+    const envProjects = readProjects().filter((project) => project.environmentId === environmentId);
+    const matched = findProjectByPath(envProjects, WILDDECK_WORKSPACE_ROOT);
+    if (matched) return matched.id;
+
+    const projectId = newProjectId();
+    const createResult = await runAtomCommand(appAtomRegistry, projectEnvironment.create, {
+      environmentId,
+      input: {
+        projectId,
+        title: inferProjectTitleFromPath(WILDDECK_WORKSPACE_ROOT),
+        workspaceRoot: WILDDECK_WORKSPACE_ROOT,
+        createWorkspaceRootIfMissing: false,
+        defaultModelSelection: null,
+      },
+    });
+    if (createResult._tag === "Success") {
+      await waitForProject({ environmentId, projectId }, 3_000).catch(() => undefined);
+      return projectId;
+    }
+
+    if (envProjects[0]) {
+      return envProjects[0].id;
+    }
+
+    const error = squashAtomCommandFailure(createResult);
+    throw error instanceof Error
+      ? error
+      : new Error("No project available in T3 environment for WildDeck specialist thread.");
+  }
+
+  private resolveCodexModelSelection(
+    environmentId: EnvironmentId,
+    route: ModelRouteSpec,
+  ): ModelSelection {
+    const providers = readEnvironmentProviders(environmentId) ?? [];
+    const codexProvider =
+      providers.find((provider) => provider.driver === "codex" && provider.enabled) ??
+      providers.find((provider) => provider.driver === "codex");
+
+    return {
+      instanceId: codexProvider?.instanceId ?? ProviderInstanceId.make("codex"),
+      model: route.model,
+      options: [{ id: "reasoningEffort", value: route.options.reasoningEffort }],
+    };
+  }
+
+  private async fetchStylePack(daemonBaseUrl: string): Promise<StylePack | null> {
+    try {
+      const res = await fetch(`${daemonBaseUrl}/api/style-pack`);
+      if (!res.ok) return null;
+      return (await res.json()) as StylePack;
+    } catch {
+      return null;
+    }
+  }
+
+  public async dispatchStage(
+    creatureSlug: string,
+    payload: StageDispatchPayload,
+    daemonBaseUrl: string,
+  ): Promise<{ threadId: ThreadId; environmentId: EnvironmentId }> {
+    const route = this.resolveModelRoute(payload.stageId, payload.modelOverride);
+    const stylePack = await this.fetchStylePack(daemonBaseUrl);
+    const environmentId = this.resolveTargetEnvironmentId();
+    const projectId = await this.resolveWildDeckProjectId(environmentId);
+    const modelSelection = this.resolveCodexModelSelection(environmentId, route);
+
+    const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
+    const threadId = newThreadId();
+    const messageId = newMessageId();
+    const createdAt = new Date().toISOString();
+    const title = `${creatureSlug} · ${payload.stageId}${
+      payload.subAssetKey ? `/${payload.subAssetKey}` : ""
+    } (${payload.targetVersion})`;
+    const prompt = buildSmallContextStagePrompt(creatureSlug, payload, route, stylePack);
+
+    this.suppressedBridgeMessageIds.add(messageId);
+    this.boundEnvironmentsByThreadId.set(threadId, environmentId);
+
+    this.activeRuns.set(runKey, {
+      creatureSlug,
+      stageId: payload.stageId,
+      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+      targetVersion: payload.targetVersion,
+      threadId,
+      model: route.model,
+      reasoningEffort: route.options.reasoningEffort,
+      startedAt: createdAt,
+    });
+
+    useCreatureShellStore.getState().bindStageThread(creatureSlug, {
+      environmentId,
+      threadId,
+      stageId: payload.stageId,
+      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+      targetVersion: payload.targetVersion,
+      model: route.model,
+      reasoningEffort: route.options.reasoningEffort,
+      boundAt: createdAt,
+    });
+
+    this.attachThreadMirror({
+      creatureSlug,
+      stageId: payload.stageId,
+      environmentId,
+      threadId,
+      daemonBaseUrl,
+      runKey,
+      model: route.model,
+      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+    });
+
+    this.emitToPane(creatureSlug, {
+      source: "t3-shell",
+      type: "stage.threadBound",
+      creatureSlug,
+      payload: {
+        stageId: payload.stageId,
+        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+        targetVersion: payload.targetVersion,
+        threadId,
+        provider: route.provider,
+        model: route.model,
+        reasoningEffort: route.options.reasoningEffort,
+        boundAt: createdAt,
+      },
+    });
+
+    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
+      environmentId,
+      input: {
+        threadId,
+        message: {
+          messageId,
+          role: "user",
+          text: prompt,
+          attachments: [],
+        },
+        modelSelection,
+        titleSeed: title,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        bootstrap: {
+          createThread: {
+            projectId,
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+          },
+        },
+        createdAt,
+      },
+    });
+
+    if (result._tag === "Failure") {
+      this.activeRuns.delete(runKey);
+      const error = squashAtomCommandFailure(result);
+      const errorMessage =
+        error instanceof Error ? error.message : "Failed to dispatch specialist thread";
+      this.emitToPane(creatureSlug, {
+        source: "t3-shell",
+        type: "stage.chat.event",
+        creatureSlug,
+        payload: {
+          stageId: payload.stageId,
+          ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+          threadId,
+          eventKind: "error",
+          errorMessage,
+        },
+      });
+      throw error instanceof Error ? error : new Error(errorMessage);
+    }
+
+    return { threadId, environmentId };
+  }
+
+  public async forwardUserChatMessage(
+    creatureSlug: string,
+    payload: StageChatSendPayload,
+    daemonBaseUrl: string,
+  ): Promise<void> {
+    const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
+    const bound = getBoundStageThreadRef(creatureSlug, payload.stageId, payload.subAssetKey);
+    const targetThreadId =
+      (payload.threadId as ThreadId | null) ??
+      (this.activeRuns.get(runKey)?.threadId as ThreadId | undefined) ??
+      bound?.threadId ??
+      null;
+
+    if (!targetThreadId) {
+      throw new Error(`No specialist thread bound for ${creatureSlug}/${payload.stageId}`);
+    }
+
+    const environmentId =
+      bound?.environmentId ??
+      this.boundEnvironmentsByThreadId.get(targetThreadId) ??
+      this.resolveTargetEnvironmentId();
+    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+      throw new Error("Current T3 connection lacks orchestration operate permission.");
+    }
+
+    if (!this.mirrorCleanups.has(targetThreadId)) {
+      this.attachThreadMirror({
+        creatureSlug,
+        stageId: payload.stageId,
+        environmentId,
+        threadId: targetThreadId,
+        daemonBaseUrl,
+        runKey,
+        model: STAGE_MODEL_MATRIX[payload.stageId].model,
+        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+      });
+    }
+
+    const messageId = newMessageId();
+    this.suppressedBridgeMessageIds.add(messageId);
+
+    const route = this.resolveModelRoute(payload.stageId);
+    const modelSelection = this.resolveCodexModelSelection(environmentId, route);
+    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
+      environmentId,
+      input: {
+        threadId: targetThreadId,
+        message: {
+          messageId,
+          role: "user",
+          text: payload.content,
+          attachments: [],
+        },
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        dispatchMode: "auto",
+      },
+    });
+
+    if (result._tag === "Failure") {
+      const error = squashAtomCommandFailure(result);
+      const errorMessage =
+        error instanceof Error ? error.message : "Failed to steer specialist thread";
+      this.emitToPane(creatureSlug, {
+        source: "t3-shell",
+        type: "stage.chat.event",
+        creatureSlug,
+        payload: {
+          stageId: payload.stageId,
+          ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+          threadId: targetThreadId,
+          eventKind: "error",
+          errorMessage,
+        },
+      });
+      throw error instanceof Error ? error : new Error(errorMessage);
+    }
+  }
+
+  private attachThreadMirror(opts: {
+    creatureSlug: string;
+    stageId: StageId;
+    environmentId: EnvironmentId;
+    threadId: ThreadId;
+    daemonBaseUrl: string;
+    runKey: RunKey;
+    subAssetKey?: string;
+    model: string;
+  }): void {
+    this.mirrorCleanups.get(opts.threadId)?.();
+
+    const stateAtom = environmentThreadStateAtom(opts.environmentId, opts.threadId);
+    const unmount = appAtomRegistry.mount(stateAtom);
+    const streamedLengths = new Map<string, number>();
+    const committedItemIds = new Set<string>();
+    const settledRunIds = new Set<string>();
+
+    const commitEntry = async (entry: ChatEntry) => {
+      try {
+        await fetch(
+          `${opts.daemonBaseUrl}/api/creatures/${encodeURIComponent(
+            opts.creatureSlug,
+          )}/stages/${encodeURIComponent(opts.stageId)}/chat`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: entry.id,
+              role: entry.role,
+              model: entry.model,
+              content: entry.content,
+              ...(entry.subAssetKey ? { subAssetKey: entry.subAssetKey } : {}),
+              triggerStubReply: false,
+            }),
+          },
+        );
+      } catch {
+        // Keep streaming bridge resilient even if daemon temporarily disconnects.
+      }
+
+      this.emitToPane(opts.creatureSlug, {
+        source: "t3-shell",
+        type: "stage.chat.event",
+        creatureSlug: opts.creatureSlug,
+        payload: {
+          stageId: opts.stageId,
+          ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+          threadId: opts.threadId,
+          eventKind: "committed",
+          entry,
+        },
+      });
+    };
+
+    const handleSnapshot = (
+      result: AsyncResult.AsyncResult<
+        { data: Option.Option<import("@t3tools/contracts").OrchestrationV2ThreadProjection> },
+        unknown
+      >,
+    ) => {
+      if (!AsyncResult.isSuccess(result)) return;
+      const projection = Option.getOrNull(result.value.data);
+      if (!projection) return;
+
+      for (const { item } of projection.visibleTurnItems) {
+        if (item.type === "assistant_message") {
+          const prevLen = streamedLengths.get(item.id) ?? 0;
+          if (item.text.length > prevLen) {
+            const deltaText = item.text.slice(prevLen);
+            streamedLengths.set(item.id, item.text.length);
+            this.emitToPane(opts.creatureSlug, {
+              source: "t3-shell",
+              type: "stage.chat.event",
+              creatureSlug: opts.creatureSlug,
+              payload: {
+                stageId: opts.stageId,
+                ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+                threadId: opts.threadId,
+                eventKind: "delta",
+                deltaText,
+                messageId: item.messageId,
+              },
+            });
+          }
+          if (!item.streaming && !committedItemIds.has(item.id) && item.text.trim().length > 0) {
+            committedItemIds.add(item.id);
+            void commitEntry({
+              ts: new Date().toISOString(),
+              id: item.messageId,
+              role: "assistant",
+              model: opts.model,
+              content: item.text,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+            });
+          }
+          continue;
+        }
+
+        if (item.type === "user_message") {
+          if (
+            !committedItemIds.has(item.id) &&
+            !this.suppressedBridgeMessageIds.has(item.messageId) &&
+            item.text.trim().length > 0
+          ) {
+            committedItemIds.add(item.id);
+            void commitEntry({
+              ts: new Date().toISOString(),
+              id: item.messageId,
+              role: "user",
+              model: opts.model,
+              content: item.text,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+            });
+          }
+          continue;
+        }
+
+        const toolInfo = formatToolItemContent(item);
+        if (toolInfo && item.completedAt !== null && !committedItemIds.has(item.id)) {
+          committedItemIds.add(item.id);
+          this.emitToPane(opts.creatureSlug, {
+            source: "t3-shell",
+            type: "stage.chat.event",
+            creatureSlug: opts.creatureSlug,
+            payload: {
+              stageId: opts.stageId,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+              threadId: opts.threadId,
+              eventKind: "tool_progress",
+              toolName: toolInfo.toolName,
+              statusText: toolInfo.content,
+            },
+          });
+          void commitEntry({
+            ts: new Date().toISOString(),
+            id: `t3_${item.id}`,
+            role: "tool",
+            model: opts.model,
+            content: toolInfo.content,
+            ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+          });
+        }
+      }
+
+      const anyRunning = projection.runs.some((run) => isRunActive(run.status));
+      const latestRun = projection.runs.at(-1);
+      if (
+        latestRun &&
+        !anyRunning &&
+        isRunTerminal(latestRun.status) &&
+        !settledRunIds.has(latestRun.id)
+      ) {
+        settledRunIds.add(latestRun.id);
+        this.activeRuns.delete(opts.runKey);
+
+        if (latestRun.status === "failed") {
+          this.emitToPane(opts.creatureSlug, {
+            source: "t3-shell",
+            type: "stage.chat.event",
+            creatureSlug: opts.creatureSlug,
+            payload: {
+              stageId: opts.stageId,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+              threadId: opts.threadId,
+              eventKind: "error",
+              errorMessage: "Specialist thread failed",
+            },
+          });
+        } else {
+          this.emitToPane(opts.creatureSlug, {
+            source: "t3-shell",
+            type: "stage.chat.event",
+            creatureSlug: opts.creatureSlug,
+            payload: {
+              stageId: opts.stageId,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+              threadId: opts.threadId,
+              eventKind: "status",
+              statusText: "Stage run completed - ready for review",
+            },
+          });
+        }
+      }
+    };
+
+    const unsubscribe = appAtomRegistry.subscribe(stateAtom, handleSnapshot);
+    handleSnapshot(appAtomRegistry.get(stateAtom));
+
+    this.mirrorCleanups.set(opts.threadId, () => {
+      unsubscribe();
+      unmount();
+    });
+  }
+}
+
+export const wildDeckStageDispatcher = new StageDispatcher();
+
+function buildStylePackPromptSection(stageId: StageId, stylePack: StylePack | null): string {
+  if (!stylePack) {
+    return [
+      "## Externalized Art Style Pack",
+      "WARNING: art-style/style-pack.json could not be loaded via /api/style-pack.",
+      "Do NOT invent or hardcode an aesthetic; read art-style/style-pack.json from workspace root before generating.",
+    ].join("\n");
+  }
+
+  const stageRule = stylePack.stageRules?.[stageId];
+  const calibrationNotice =
+    stylePack.status === "draft_uncalibrated" || stylePack.status === "uncalibrated"
+      ? `STATUS: ${stylePack.status} - follow structural guardrails below and flag aesthetic assumptions for user calibration.`
+      : "STATUS: locked - strictly enforce all global & stage-specific art style rules.";
+
+  const globalRules = stylePack.globalRules;
+  const lines: Array<string | null> = [
+    `## Externalized Art Style Pack (v${stylePack.stylePackVersion})`,
+    calibrationNotice,
+    globalRules ? `- Silhouette: ${globalRules.silhouettePhilosophy ?? "unspecified"}` : null,
+    globalRules ? `- Proportions: ${formatRuleValue(globalRules.proportionRatios)}` : null,
+    globalRules
+      ? `- Palette (60/30/10): ${formatRuleValue(globalRules.paletteEnvelope603010)}`
+      : null,
+    globalRules ? `- Surface Finish: ${formatRuleValue(globalRules.surfaceFinish)}` : null,
+    globalRules ? `- Lighting Preset: ${formatRuleValue(globalRules.lightingPreset)}` : null,
+    globalRules?.forbiddenRules && globalRules.forbiddenRules.length > 0
+      ? `- Forbidden: ${globalRules.forbiddenRules.join("; ")}`
+      : null,
+    stageRule
+      ? [
+          `### Stage Rules (${stageId})`,
+          stageRule.summary ? `- Summary: ${stageRule.summary}` : null,
+          stageRule.checklist && stageRule.checklist.length > 0
+            ? `- Checklist: ${stageRule.checklist.join(" | ")}`
+            : null,
+          stageRule.promptDirectives && stageRule.promptDirectives.length > 0
+            ? `- Directives:\n${stageRule.promptDirectives.map((d) => `  * ${d}`).join("\n")}`
+            : null,
+          stageRule.qaThresholds
+            ? `- QA Thresholds: ${JSON.stringify(stageRule.qaThresholds)}`
+            : null,
+          stageRule.toolParams ? `- Tool Params: ${JSON.stringify(stageRule.toolParams)}` : null,
+        ]
+          .filter((entry): entry is string => entry !== null)
+          .join("\n")
+      : null,
+  ];
+
+  return lines.filter((line): line is string => line !== null).join("\n");
+}
+
+function buildSmallContextStagePrompt(
+  creatureSlug: string,
+  payload: StageDispatchPayload,
+  route: ModelRouteSpec,
+  stylePack: StylePack | null,
+): string {
+  const is3DStage = (
+    ["03_master_3d", "04_retopo_bake", "05_rig", "06_animations"] as StageId[]
+  ).includes(payload.stageId);
+
+  const upstreamLines = Object.entries(payload.contextPaths.upstreamArtifactDirs)
+    .map(
+      ([stage, dir]) =>
+        `- ${stage} (version ${payload.upstreamVersions[stage as StageId] ?? "active"}): ${dir}`,
+    )
+    .join("\n");
+
+  return [
+    `# WildDeck Specialist Task: ${creatureSlug} / ${payload.stageId}`,
+    payload.subAssetKey ? `SubAsset Key: ${payload.subAssetKey}` : null,
+    `Target Immutable Version: ${payload.targetVersion}`,
+    `Model Route: ${route.provider} / ${route.model} (reasoningEffort=${route.options.reasoningEffort})`,
+    `Required Tools: ${route.requiredTools.join(", ")}`,
+    `DAG Upstream Dependencies: ${STAGE_DEPENDENCIES[payload.stageId].join(", ") || "none"}`,
+    route.notes ? `Stage Constraints: ${route.notes}` : null,
+    "",
+    buildStylePackPromptSection(payload.stageId, stylePack),
+    "",
+    "## Scoped Input & Output Paths",
+    `- Manifest: ${payload.contextPaths.manifestPath}`,
+    `- Style Pack File: ${payload.contextPaths.stylePackPath}`,
+    `- Target Version Dir (write artifacts/, previews/, qa_report.json, version.meta.json here): ${payload.contextPaths.targetVersionDir}`,
+    `- Live Preview Dir (emit step_NNN.png, latest.png, live_meta.json${
+      is3DStage ? ", AND checkpoint latest.glb" : ""
+    } while working): ${payload.contextPaths.liveDir}`,
+    payload.contextPaths.parentVersionDir
+      ? `- Branch Parent Version (${payload.parentVersion}): ${payload.contextPaths.parentVersionDir}`
+      : null,
+    upstreamLines ? `\n## Pinned Upstream Artifacts\n${upstreamLines}` : null,
+    payload.feedback
+      ? `\n## Rejection / Parent Feedback\nDecision: ${payload.feedback.decision}\nTags: ${payload.feedback.issueTags.join(", ")}\nNotes: ${payload.feedback.notes}`
+      : null,
+    payload.notes ? `\n## Revision Notes\n${payload.notes}` : null,
+    "",
+    "## Immutable Versioning & Gate Rules",
+    "- NEVER overwrite an existing committed version directory.",
+    "- Write outputs exclusively inside Target Version Dir and Live Preview Dir.",
+    "- Record exact upstreamVersions and parentVersion in version.meta.json.",
+    "- Stop in in_review state for human Wait-for-Me approval; never trigger downstream runs.",
+  ]
+    .filter((line): line is string => line !== null)
+    .join("\n");
+}

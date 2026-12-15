@@ -58,6 +58,7 @@ import {
   searchSlashCommandItems,
   slashCommandItemsForPromptPosition,
 } from "./composerSlashCommandSearch";
+import { CREATURE_COMMAND_DESCRIPTION } from "../../integrations/wilddeck/creatureCommandHandler";
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
 const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
@@ -311,6 +312,13 @@ export function useComposerMenuItems({
               },
             ] as const)
           : []),
+        {
+          id: "slash:creature",
+          type: "slash-command",
+          command: "creature",
+          label: "/creature",
+          description: CREATURE_COMMAND_DESCRIPTION,
+        },
       ] satisfies ReadonlyArray<Extract<ComposerCommandItem, { type: "slash-command" }>>;
       const slashMenuSkills = getProviderSkillsForSlashMenu(
         selectedProviderSkills,

@@ -303,6 +303,8 @@ import {
   SidebarSectionHeader,
   SidebarSectionPlaceholder,
 } from "./sidebar/SidebarListMarkers";
+import { CreatureSidebarSection } from "../integrations/wilddeck/CreatureSidebarItem";
+import { useCreatureShellStore } from "../integrations/wilddeck/creatureShellStore";
 
 declare module "@tanstack/react-router" {
   interface HistoryState {
@@ -1191,7 +1193,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     canClearMissingScope: allProjectSnapshotsReady && allProjectConfigsReady,
   });
   const isSearchingThreads = threadSearchQuery.trim().length > 0;
-  const threads = useQuietThreadShells(isSearchingThreads);
+  const hiddenSpecialistThreadIds = useCreatureShellStore(
+    (state) => state.hiddenSpecialistThreadIds,
+  );
+  const hasOpenCreatures = useCreatureShellStore((state) => state.orderedSlugs.length > 0);
+  const threads = useQuietThreadShells(isSearchingThreads).filter(
+    (thread) => hiddenSpecialistThreadIds[thread.id] !== true,
+  );
   const promotingDraftThreadKeys = usePromotingDraftThreadKeys();
   const listedThreads =
     promotingDraftThreadKeys.length === 0
@@ -2340,6 +2348,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   // Subscribe to draft content only when an otherwise empty sidebar could toggle its empty state.
   const canShowEmptyState =
     !isSearchingThreads &&
+    !hasOpenCreatures &&
     !hasProjectFolders &&
     pinnedThreads.length + activeThreads.length + workingThreads.length + snoozedThreads.length ===
       0 &&
@@ -3983,6 +3992,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     const from =
                       isContextDrag || draggedOutline ? null : (dragState?.activeSection ?? null);
                     const items: ReactNode[] = [
+                      <CreatureSidebarSection key="wilddeck-creatures" />,
                       <SidebarDraftBlock
                         key="draft-sessions"
                         draftIds={draftIds}

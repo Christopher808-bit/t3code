@@ -53,7 +53,11 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { createModelSelection } from "@t3tools/shared/model";
 import { type SetStateAction, useLayoutEffect, useRef } from "react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
+import {
+  executeCreatureSlashCommand,
+  parseCreatureSlashCommand,
+} from "../../integrations/wilddeck/creatureCommandHandler";
 import {
   isAtomCommandInterrupted,
   settlePromise,
@@ -414,6 +418,7 @@ export function useComposerSend(input: ComposerSendInput) {
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const handleNewThread = useNewThreadHandler();
   const navigate = useNavigate();
+  const router = useRouter();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
@@ -472,6 +477,19 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
+    const creatureCommand =
+      !directAnnotation && !draftHasNonPromptContent(composerDraftTarget)
+        ? parseCreatureSlashCommand(promptAtSend)
+        : null;
+    if (creatureCommand) {
+      setComposerDraftPrompt(composerDraftTarget, "");
+      if (currentRouteThreadKeyRef.current === routeThreadKey) {
+        promptRef.current = "";
+        composerRef.current?.resetCursorState();
+      }
+      void executeCreatureSlashCommand(creatureCommand.rawArgs, router);
+      return;
+    }
     if (
       usageLimitsOffered &&
       usageLimitsKey !== null &&

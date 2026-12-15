@@ -113,6 +113,8 @@ import {
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
+import { isCreatureSlashCommand } from "../../integrations/wilddeck/creatureCommandHandler";
+import { useCreatureShellStore } from "../../integrations/wilddeck/creatureShellStore";
 import { threadHasStarted } from "../../lib/chatThreadActions";
 import {
   dataTransferHasComposerMention,
@@ -2359,13 +2361,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         : null;
   });
   const submissionTarget = activePendingProgress ? "pending-user-input" : "provider-turn";
-  const submissionBlocked = isComposerSubmissionBlocked({
-    submissionTarget,
-    noProviderAvailable,
-    sendDisabledReason,
-    attachmentBlockReason,
-    environmentUnavailable: environmentUnavailable !== null,
-  });
+  const isCreatureCommandPrompt = isCreatureSlashCommand(prompt);
+  const submissionBlocked =
+    !isCreatureCommandPrompt &&
+    isComposerSubmissionBlocked({
+      submissionTarget,
+      noProviderAvailable,
+      sendDisabledReason,
+      attachmentBlockReason,
+      environmentUnavailable: environmentUnavailable !== null,
+    });
   const submitAfterPreparingImages = useSubmitAfterPreparingImages(
     attachmentTargetKey,
     submissionBlocked,
@@ -2376,12 +2381,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     [...composerImages, ...composerFiles].map((attachment) => attachment.id),
   );
   // The pending Submit button follows the answer's own blockers, matching submitComposer.
-  const primaryActionSendDisabledReason =
-    (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
-    (speechInput.preparing ? gt`Preparing voice input` : null);
+  const primaryActionSendDisabledReason = isCreatureCommandPrompt
+    ? null
+    : ((activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
+      (speechInput.preparing ? gt`Preparing voice input` : null));
   const primaryActionEnvironmentUnavailable =
-    environmentUnavailable !== null ||
-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+    !isCreatureCommandPrompt &&
+    (environmentUnavailable !== null ||
+      (!activePendingProgress && (noProviderAvailable || projectSelectionRequired)));
   const composerSuggestionsVisible =
     composerMenuOpen && !hiddenThread && !speechInput.freezesEditor;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
@@ -2527,6 +2534,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           { expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd) },
         );
         if (applied) setComposerHighlightedItemId(null);
+        return;
+      }
+      if (item.command === "creature") {
+        const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
+          expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+          focusEditorAfterReplace: false,
+        });
+        if (applied) {
+          setComposerHighlightedItemId(null);
+          useCreatureShellStore.getState().setLauncherOpen(true);
+        }
         return;
       }
       return;
@@ -2791,9 +2809,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return false;
     }
     if (
-      (activePendingProgress?.isLastQuestion && otherQuestionVoiceActive) ||
-      submissionBlocked ||
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+      !isCreatureSlashCommand(promptRef.current) &&
+      ((activePendingProgress?.isLastQuestion && otherQuestionVoiceActive) ||
+        submissionBlocked ||
+        !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
     ) {
       event?.preventDefault();
       return false;
