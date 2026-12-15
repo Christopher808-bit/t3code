@@ -3,6 +3,7 @@ import type {
   OrchestrationV2ThreadShell,
   ServerProvider,
 } from "@t3tools/contracts";
+import { scrubModelId } from "@t3tools/shared/telemetryScrub";
 
 import { BUNDLED_MODEL_MANIFEST } from "../provider/ModelManifest.ts";
 
@@ -12,7 +13,7 @@ export interface ProviderDimensions {
 }
 
 /**
- * Anonymous provider and model for a model selection. Instance ids are
+ * Provider and catalog model for a model selection. Instance ids are
  * user-defined, so only the driver kind is reported.
  */
 export function providerDimensions(
@@ -40,30 +41,25 @@ const MANIFEST_LABELS: ReadonlyMap<string, string> = new Map(
   ),
 );
 
-// Drivers whose model lists come from the vendor. OpenCode, Pi, fx, and ACP agents list
-// the user's own configuration, such as local Ollama tags or GGUF paths.
-const VENDOR_CATALOG_DRIVERS: ReadonlySet<string> = new Set([
-  "codex",
-  "claudeAgent",
-  "cursor",
-  "grok",
-  "antigravity",
-  "kiro",
-  "muse",
-]);
+// Drivers with no bundled catalog, whose model lists come from the vendor. Codex, Claude and
+// Antigravity are not here: their lists can also hold the names of a gateway, a cloud deployment
+// or a custom provider, and no field marks every such case, so only bundled names are reported.
+// OpenCode, Pi, fx, and ACP agents list the user's own configuration.
+const VENDOR_CATALOG_DRIVERS: ReadonlySet<string> = new Set(["cursor", "grok", "kiro", "muse"]);
 
-// A custom endpoint, gateway, or Bedrock serves whatever names its owner chose.
-const listsVendorModels = ({ driver, auth }: ServerProvider) =>
+// A custom endpoint serves whatever names its owner chose. A list that is not from a complete,
+// ready probe can still hold such names: the registry keeps earlier models when a probe fails.
+const listsVendorModels = ({ driver, auth, status, modelsIncomplete }: ServerProvider) =>
   VENDOR_CATALOG_DRIVERS.has(driver) &&
+  status === "ready" &&
+  modelsIncomplete !== true &&
   auth.endpoint === undefined &&
-  auth.type !== "customEndpoint" &&
-  auth.type !== "bedrock";
+  auth.type !== "customEndpoint";
 
 /**
- * The model name analytics reports. A routed id, alias, or dated snapshot that the
- * bundled manifest or a vendor's own model list knows, such as `anthropic/claude-opus-5-5`
- * or `antigravity-default`, maps to its catalog slug. Any other id can name a user, a
- * deployment, or a local file, so it reports only the driver as `custom:<driver>`.
+ * The model name analytics reports: the catalog slug of an id, alias or dated snapshot that the
+ * bundled manifest knows, or that a trusted vendor list knows. Any other id can name a user, a
+ * deployment or a local file, so it reports only the driver as `custom:<driver>`.
  */
 export function modelLabel(
   providers: ReadonlyArray<ServerProvider>,
@@ -264,6 +260,9 @@ export function agentToolProperties(input: {
     tool: input.tool,
     callerProvider: caller.provider,
     callerModel: caller.model,
+    // Raw model names are Full only: `eventProjection.ts` drops them at Minimal.
+    callerRawModel:
+      input.caller === undefined ? undefined : scrubModelId(input.caller.modelSelection.model),
     callerOrigin:
       input.caller === undefined
         ? undefined
@@ -284,6 +283,7 @@ export function agentToolProperties(input: {
       ...base,
       targetProvider: target.provider,
       targetModel: target.model,
+      targetRawModel: scrubModelId(thread.modelSelection.model),
       targetRuntimeMode: thread.runtimeMode,
       targetInteractionMode: thread.interactionMode,
       crossProvider: crossProvider(caller.provider, target.provider),
