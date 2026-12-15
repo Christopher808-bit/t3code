@@ -1,14 +1,39 @@
 /* oxlint-disable t3code/no-untranslated-copy -- WildDeck sidebar labels and tooltips are English-only domain strings. */
 import { useMatches, useNavigate } from "@tanstack/react-router";
 import { BoxIcon, PlusIcon, XIcon } from "lucide-react";
-import { memo } from "react";
+import { memo, useEffect } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useSidebarMobile } from "~/components/ui/sidebar";
 import { cn } from "~/lib/utils";
 import { getCreatureStudioBaseUrl, type SidebarStatus } from "./contract";
+import { fetchCreaturesList } from "./creatureCommandHandler";
 import { type CreatureThreadEntry, useCreatureShellStore } from "./creatureShellStore";
+
+const STARTUP_PROBE_TIMEOUT_MS = 2_000;
+const FOCUS_REFRESH_COOLDOWN_MS = 15_000;
+let startupProbeDispatched = false;
+let lastDaemonSyncAt = 0;
+let syncInFlight: Promise<void> | null = null;
+
+function syncCreaturesSilently(): Promise<void> {
+  if (syncInFlight) return syncInFlight;
+  lastDaemonSyncAt = Date.now();
+  syncInFlight = fetchCreaturesList(getCreatureStudioBaseUrl(), {
+    timeoutMs: STARTUP_PROBE_TIMEOUT_MS,
+  })
+    .then((list) => {
+      useCreatureShellStore.getState().syncCreaturesFromDaemon(list);
+    })
+    .catch(() => {
+      // Fail silently when the Creature Studio daemon is offline or unreachable.
+    })
+    .finally(() => {
+      syncInFlight = null;
+    });
+  return syncInFlight;
+}
 
 interface CreatureSidebarItemProps {
   readonly entry: CreatureThreadEntry;
@@ -163,6 +188,26 @@ export function CreatureSidebarSection() {
       return null;
     },
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs sidebar creature list with local Creature Studio daemon on startup and throttled window focus
+  useEffect(() => {
+    if (!startupProbeDispatched) {
+      startupProbeDispatched = true;
+      void syncCreaturesSilently();
+    }
+
+    const handleWindowFocus = () => {
+      if (Date.now() - lastDaemonSyncAt < FOCUS_REFRESH_COOLDOWN_MS) {
+        return;
+      }
+      void syncCreaturesSilently();
+    };
+
+    window.addEventListener("focus", handleWindowFocus);
+    return () => {
+      window.removeEventListener("focus", handleWindowFocus);
+    };
+  }, []);
 
   const entries = orderedSlugs
     .map((slug) => creaturesBySlug[slug])

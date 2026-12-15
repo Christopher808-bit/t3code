@@ -158,11 +158,25 @@ export async function ensureCreatureDaemon(options?: {
   };
 }
 
+export function unwrapHydratedCreature(raw: unknown): HydratedCreature | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const record = raw as Record<string, unknown>;
+  const candidate =
+    record.creature && typeof record.creature === "object"
+      ? (record.creature as Partial<HydratedCreature>)
+      : (record as Partial<HydratedCreature>);
+  if (candidate.manifest && candidate.state && candidate.stages) {
+    return candidate as HydratedCreature;
+  }
+  return undefined;
+}
+
 export async function fetchCreaturesList(
   baseUrl = getCreatureStudioBaseUrl(),
+  options?: { readonly timeoutMs?: number },
 ): Promise<CreatureSummary[]> {
   const res = await fetch(`${baseUrl}/api/creatures`, {
-    signal: AbortSignal.timeout(4_000),
+    signal: AbortSignal.timeout(options?.timeoutMs ?? 4_000),
   });
   if (!res.ok) {
     throw new Error(`Failed to list creatures (${res.status})`);
@@ -187,7 +201,9 @@ async function hydrateAndStoreCreature(
     signal: AbortSignal.timeout(4_000),
   }).catch(() => null);
   const hydrated =
-    detailRes && detailRes.ok ? ((await detailRes.json()) as HydratedCreature) : undefined;
+    detailRes && detailRes.ok
+      ? unwrapHydratedCreature(await detailRes.json().catch(() => null))
+      : undefined;
 
   if (summary) {
     store.openCreatureThread(buildCreatureThreadEntry(summary, hydrated, existing));
@@ -303,20 +319,34 @@ export async function createAndOpenCreature(
   }).catch(() => null);
   const stylePack = styleRes && styleRes.ok ? ((await styleRes.json()) as StylePack) : null;
 
-  const res = await fetch(`${daemon.baseUrl}/api/creatures`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      slug,
-      displayName: input.displayName?.trim() || slug,
-      archetype: input.archetype ?? "quadruped",
-      sizeTier: input.sizeTier ?? "medium",
-      element: input.element?.trim() || "Neutral",
-      rarity: input.rarity?.trim() || "Common",
-      ...(stylePack?.stylePackVersion ? { stylePackVersion: stylePack.stylePackVersion } : {}),
-      animations: [...CORE_ANIMATIONS],
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${daemon.baseUrl}/api/creatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug,
+        displayName: input.displayName?.trim() || slug,
+        archetype: input.archetype ?? "quadruped",
+        sizeTier: input.sizeTier ?? "medium",
+        element: input.element?.trim() || "Neutral",
+        rarity: input.rarity?.trim() || "Common",
+        ...(stylePack?.stylePackVersion ? { stylePackVersion: stylePack.stylePackVersion } : {}),
+        animations: [...CORE_ANIMATIONS],
+      }),
+      signal: AbortSignal.timeout(5_000),
+    });
+  } catch (error) {
+    toastManager.add({
+      type: "error",
+      title: `Failed to reach Creature Studio daemon`,
+      description:
+        error instanceof Error
+          ? error.message
+          : `Network or timeout error creating "${slug}" at ${daemon.baseUrl}.`,
+    });
+    return false;
+  }
 
   if (!res.ok) {
     const errorText = await res.text().catch(() => "");
@@ -348,21 +378,38 @@ export async function seedAndOpenDemoCreature(router: AnyRouter): Promise<boolea
     return false;
   }
 
-  const res = await fetch(`${daemon.baseUrl}/api/creatures/seed-demo`, {
-    method: "POST",
-    signal: AbortSignal.timeout(5_000),
-  });
-  if (!res.ok) {
+  let res: Response;
+  let seeded: SeedDemoResponse;
+  try {
+    res = await fetch(`${daemon.baseUrl}/api/creatures/seed-demo`, {
+      method: "POST",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) {
+      toastManager.add({
+        type: "error",
+        title: "Failed to seed demo creature",
+        description: `HTTP ${res.status}`,
+      });
+      return false;
+    }
+    seeded = (await res.json()) as SeedDemoResponse;
+  } catch (error) {
     toastManager.add({
       type: "error",
-      title: "Failed to seed demo creature",
-      description: `HTTP ${res.status}`,
+      title: "Failed to reach Creature Studio daemon",
+      description:
+        error instanceof Error
+          ? error.message
+          : `Network or timeout error seeding demo creature at ${daemon.baseUrl}.`,
     });
     return false;
   }
 
-  const seeded = (await res.json()) as SeedDemoResponse;
-  const slug = seeded.slug || "ember-lynx-demo";
+  const slug =
+    (typeof seeded.slug === "string" && seeded.slug.trim()) ||
+    (typeof seeded.creature?.manifest?.slug === "string" && seeded.creature.manifest.slug.trim()) ||
+    "ember-lynx-demo";
   await hydrateAndStoreCreature(slug, daemon.baseUrl);
   await navigateToCreatureTab(slug, router);
   return true;
@@ -393,9 +440,11 @@ export async function openRawStageThread(
       signal: AbortSignal.timeout(2_500),
     }).catch(() => null);
     if (detailRes?.ok) {
-      const hydrated = (await detailRes.json()) as HydratedCreature;
-      const resolvedStage = stageId ?? hydrated.state.currentStage;
-      candidateThreadId = hydrated.state.stages[resolvedStage]?.threadId ?? null;
+      const hydrated = unwrapHydratedCreature(await detailRes.json().catch(() => null));
+      if (hydrated) {
+        const resolvedStage = stageId ?? hydrated.state.currentStage;
+        candidateThreadId = hydrated.state.stages[resolvedStage]?.threadId ?? null;
+      }
     }
   }
 

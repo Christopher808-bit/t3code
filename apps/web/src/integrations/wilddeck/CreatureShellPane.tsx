@@ -171,14 +171,26 @@ export function CreatureShellPane({ creatureSlug }: CreatureShellPaneProps) {
         case "bridge.ready": {
           setBridgeConnected(true);
           updateSidebarStatus(creatureSlug, {
-            currentStage: msg.payload.currentStage,
-            activeStages: msg.payload.activeStages,
-            workingCount: msg.payload.workingCount,
-            reviewCount: msg.payload.reviewCount,
-            summaryLabel: msg.payload.summaryLabel,
-            activeVersion: msg.payload.activeVersion,
-            sidebarStatus: msg.payload.sidebarStatus,
-            thumbnailUrl: msg.payload.thumbnailUrl,
+            ...(msg.payload.currentStage ? { currentStage: msg.payload.currentStage } : {}),
+            ...(Array.isArray(msg.payload.activeStages)
+              ? { activeStages: msg.payload.activeStages }
+              : {}),
+            ...(typeof msg.payload.workingCount === "number"
+              ? { workingCount: msg.payload.workingCount }
+              : {}),
+            ...(typeof msg.payload.reviewCount === "number"
+              ? { reviewCount: msg.payload.reviewCount }
+              : {}),
+            ...(typeof msg.payload.summaryLabel === "string" && msg.payload.summaryLabel.length > 0
+              ? { summaryLabel: msg.payload.summaryLabel }
+              : {}),
+            ...(msg.payload.activeVersion !== undefined
+              ? { activeVersion: msg.payload.activeVersion }
+              : {}),
+            ...(msg.payload.sidebarStatus ? { sidebarStatus: msg.payload.sidebarStatus } : {}),
+            ...(typeof msg.payload.thumbnailUrl === "string" && msg.payload.thumbnailUrl.length > 0
+              ? { thumbnailUrl: msg.payload.thumbnailUrl }
+              : {}),
             updatedAt: new Date().toISOString(),
           });
           const win = iframeRef.current?.contentWindow;
@@ -208,19 +220,39 @@ export function CreatureShellPane({ creatureSlug }: CreatureShellPaneProps) {
 
         case "sidebar.status": {
           updateSidebarStatus(creatureSlug, {
-            displayName: msg.payload.displayName,
-            currentStage: msg.payload.currentStage,
-            activeStages: msg.payload.activeStages,
-            workingCount: msg.payload.workingCount,
-            reviewCount: msg.payload.reviewCount,
-            summaryLabel: msg.payload.summaryLabel,
-            activeVersion: msg.payload.activeVersion,
-            approvedVersion: msg.payload.approvedVersion,
-            sidebarStatus: msg.payload.status,
-            stale: msg.payload.stale,
-            staleStageCount: msg.payload.staleStageCount,
-            thumbnailUrl: msg.payload.thumbnailUrl,
-            updatedAt: msg.payload.updatedAt,
+            ...(typeof msg.payload.displayName === "string" && msg.payload.displayName.length > 0
+              ? { displayName: msg.payload.displayName }
+              : {}),
+            ...(msg.payload.currentStage ? { currentStage: msg.payload.currentStage } : {}),
+            ...(Array.isArray(msg.payload.activeStages)
+              ? { activeStages: msg.payload.activeStages }
+              : {}),
+            ...(typeof msg.payload.workingCount === "number"
+              ? { workingCount: msg.payload.workingCount }
+              : {}),
+            ...(typeof msg.payload.reviewCount === "number"
+              ? { reviewCount: msg.payload.reviewCount }
+              : {}),
+            ...(typeof msg.payload.summaryLabel === "string" && msg.payload.summaryLabel.length > 0
+              ? { summaryLabel: msg.payload.summaryLabel }
+              : {}),
+            ...(msg.payload.activeVersion !== undefined
+              ? { activeVersion: msg.payload.activeVersion }
+              : {}),
+            ...(msg.payload.approvedVersion !== undefined
+              ? { approvedVersion: msg.payload.approvedVersion }
+              : {}),
+            ...(msg.payload.status ? { sidebarStatus: msg.payload.status } : {}),
+            ...(typeof msg.payload.stale === "boolean" ? { stale: msg.payload.stale } : {}),
+            ...(typeof msg.payload.staleStageCount === "number"
+              ? { staleStageCount: msg.payload.staleStageCount }
+              : {}),
+            ...(typeof msg.payload.thumbnailUrl === "string" && msg.payload.thumbnailUrl.length > 0
+              ? { thumbnailUrl: msg.payload.thumbnailUrl }
+              : {}),
+            ...(typeof msg.payload.updatedAt === "string" && msg.payload.updatedAt.length > 0
+              ? { updatedAt: msg.payload.updatedAt }
+              : {}),
           });
           break;
         }

@@ -34,6 +34,7 @@ import {
   type HostToCreatureMessage,
   type ModelRouteSpec,
   type StageChatSendPayload,
+  type StageDispatchContextPaths,
   type StageDispatchPayload,
   type StageId,
   type StylePack,
@@ -43,6 +44,50 @@ import {
   makeSubAssetBindKey,
   useCreatureShellStore,
 } from "./creatureShellStore";
+
+export interface NormalizedStageDispatchPayload extends StageDispatchPayload {
+  readonly targetVersion: string;
+  readonly upstreamVersions: Partial<Record<StageId, string>>;
+  readonly contextPaths: StageDispatchContextPaths;
+}
+
+export function normalizeStageDispatchPayload(
+  creatureSlug: string,
+  payload: StageDispatchPayload,
+): NormalizedStageDispatchPayload {
+  const targetVersion =
+    typeof payload.targetVersion === "string" && payload.targetVersion.trim().length > 0
+      ? payload.targetVersion.trim()
+      : "v001";
+  const creatureDir = `${WILDDECK_WORKSPACE_ROOT}/creatures/${creatureSlug}`;
+  const rawPaths = payload.contextPaths ?? {};
+  const stageDir = rawPaths.stageDir ?? `${creatureDir}/stages/${payload.stageId}`;
+  const versionBaseDir = payload.subAssetKey
+    ? `${stageDir}/subassets/${payload.subAssetKey}`
+    : stageDir;
+  const parentVersionDir =
+    rawPaths.parentVersionDir !== undefined
+      ? rawPaths.parentVersionDir
+      : payload.parentVersion
+        ? `${versionBaseDir}/versions/${payload.parentVersion}`
+        : null;
+
+  return {
+    ...payload,
+    targetVersion,
+    upstreamVersions: payload.upstreamVersions ?? {},
+    contextPaths: {
+      manifestPath: rawPaths.manifestPath ?? `${creatureDir}/creature.manifest.json`,
+      stylePackPath:
+        rawPaths.stylePackPath ?? `${WILDDECK_WORKSPACE_ROOT}/art-style/style-pack.json`,
+      stageDir,
+      targetVersionDir: rawPaths.targetVersionDir ?? `${versionBaseDir}/versions/${targetVersion}`,
+      liveDir: rawPaths.liveDir ?? `${stageDir}/live`,
+      parentVersionDir,
+      upstreamArtifactDirs: rawPaths.upstreamArtifactDirs ?? {},
+    },
+  };
+}
 
 type HostEventMessage = {
   [K in HostToCreatureMessage["type"]]: Omit<
@@ -255,9 +300,10 @@ class StageDispatcher {
 
   public async dispatchStage(
     creatureSlug: string,
-    payload: StageDispatchPayload,
+    rawPayload: StageDispatchPayload,
     daemonBaseUrl: string,
   ): Promise<{ threadId: ThreadId; environmentId: EnvironmentId }> {
+    const payload = normalizeStageDispatchPayload(creatureSlug, rawPayload);
     const route = this.resolveModelRoute(payload.stageId, payload.modelOverride);
     const stylePack = await this.fetchStylePack(daemonBaseUrl);
     const environmentId = this.resolveTargetEnvironmentId();
@@ -710,10 +756,11 @@ function buildStylePackPromptSection(stageId: StageId, stylePack: StylePack | nu
 
 function buildSmallContextStagePrompt(
   creatureSlug: string,
-  payload: StageDispatchPayload,
+  rawPayload: StageDispatchPayload,
   route: ModelRouteSpec,
   stylePack: StylePack | null,
 ): string {
+  const payload = normalizeStageDispatchPayload(creatureSlug, rawPayload);
   const is3DStage = (
     ["03_master_3d", "04_retopo_bake", "05_rig", "06_animations"] as StageId[]
   ).includes(payload.stageId);
@@ -748,7 +795,7 @@ function buildSmallContextStagePrompt(
       : null,
     upstreamLines ? `\n## Pinned Upstream Artifacts\n${upstreamLines}` : null,
     payload.feedback
-      ? `\n## Rejection / Parent Feedback\nDecision: ${payload.feedback.decision}\nTags: ${payload.feedback.issueTags.join(", ")}\nNotes: ${payload.feedback.notes}`
+      ? `\n## Rejection / Parent Feedback\nDecision: ${payload.feedback.decision}\nTags: ${(payload.feedback.issueTags ?? []).join(", ")}\nNotes: ${payload.feedback.notes}`
       : null,
     payload.notes ? `\n## Revision Notes\n${payload.notes}` : null,
     "",

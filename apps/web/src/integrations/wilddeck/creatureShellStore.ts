@@ -51,6 +51,7 @@ interface PersistedCreatureShellState {
   creaturesBySlug: Record<string, CreatureThreadEntry>;
   orderedSlugs: string[];
   hiddenSpecialistThreadIds: Record<string, true>;
+  dismissedSlugs: Record<string, true>;
 }
 
 interface CreatureShellStoreState extends PersistedCreatureShellState {
@@ -63,6 +64,7 @@ interface CreatureShellStoreState extends PersistedCreatureShellState {
   ) => void;
   bindStageThread: (slug: string, ref: BoundStageThreadRef) => void;
   closeCreatureThread: (slug: string) => void;
+  syncCreaturesFromDaemon: (summaries: readonly CreatureSummary[]) => void;
   setLauncherOpen: (open: boolean) => void;
 }
 
@@ -79,6 +81,7 @@ function createEmptyPersistedState(): PersistedCreatureShellState {
     creaturesBySlug: {},
     orderedSlugs: [],
     hiddenSpecialistThreadIds: {},
+    dismissedSlugs: {},
   };
 }
 
@@ -154,10 +157,20 @@ function readPersistedState(): PersistedCreatureShellState {
       }
     }
 
+    const dismissedSlugs: Record<string, true> = {};
+    if (parsed.dismissedSlugs && typeof parsed.dismissedSlugs === "object") {
+      for (const [slug, flag] of Object.entries(parsed.dismissedSlugs)) {
+        if (flag === true && slug.length > 0) {
+          dismissedSlugs[slug] = true;
+        }
+      }
+    }
+
     return {
       creaturesBySlug,
       orderedSlugs,
       hiddenSpecialistThreadIds,
+      dismissedSlugs,
     };
   } catch {
     return createEmptyPersistedState();
@@ -184,8 +197,13 @@ export function buildCreatureThreadEntry(
   if (!hydrated) {
     const workingCount = summary.workingCount ?? 0;
     const reviewCount = summary.reviewCount ?? 0;
+    const activeStages = summary.activeStages ?? [];
     const sidebarStatus: SidebarStatus =
-      workingCount > 0 ? "working" : reviewCount > 0 ? "needs-review" : "approved";
+      workingCount > 0
+        ? "working"
+        : reviewCount > 0 || activeStages.length > 0 || summary.approvedStagesCount === 0
+          ? "needs-review"
+          : "approved";
     const summaryLabel =
       [
         workingCount > 0 ? `${workingCount} working` : null,
@@ -200,7 +218,7 @@ export function buildCreatureThreadEntry(
       creatureSlug: summary.slug,
       displayName: summary.displayName,
       currentStage: summary.currentStage,
-      activeStages: summary.activeStages ?? [],
+      activeStages,
       workingCount,
       reviewCount,
       summaryLabel,
@@ -209,7 +227,7 @@ export function buildCreatureThreadEntry(
       sidebarStatus,
       stale: summary.staleStagesCount > 0,
       staleStageCount: summary.staleStagesCount,
-      thumbnailUrl: summary.thumbnailUrl,
+      thumbnailUrl: summary.thumbnailUrl ?? existing?.thumbnailUrl ?? null,
       updatedAt: summary.updatedAt,
       boundStageThreads: existingBound,
       subAssetBoundThreads: existingSubAssets,
@@ -244,6 +262,33 @@ export function buildCreatureThreadEntry(
     boundStageThreads: existingBound,
     subAssetBoundThreads: existingSubAssets,
   };
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function areCreatureEntriesEqual(a: CreatureThreadEntry, b: CreatureThreadEntry): boolean {
+  return (
+    a.t3ThreadId === b.t3ThreadId &&
+    a.displayName === b.displayName &&
+    a.currentStage === b.currentStage &&
+    a.workingCount === b.workingCount &&
+    a.reviewCount === b.reviewCount &&
+    a.summaryLabel === b.summaryLabel &&
+    a.activeVersion === b.activeVersion &&
+    a.approvedVersion === b.approvedVersion &&
+    a.sidebarStatus === b.sidebarStatus &&
+    a.stale === b.stale &&
+    a.staleStageCount === b.staleStageCount &&
+    a.thumbnailUrl === b.thumbnailUrl &&
+    a.updatedAt === b.updatedAt &&
+    areStringArraysEqual(a.activeStages, b.activeStages)
+  );
 }
 
 function formatPlaceholderCreatureEntry(slug: string, displayName?: string): CreatureThreadEntry {
@@ -297,25 +342,43 @@ export const useCreatureShellStore = create<CreatureShellStoreState>((set, get) 
         entry.creatureSlug,
         ...state.orderedSlugs.filter((slug) => slug !== entry.creatureSlug),
       ];
+      const nextDismissed = { ...state.dismissedSlugs };
+      delete nextDismissed[entry.creatureSlug];
       writePersistedState({
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,
         hiddenSpecialistThreadIds: state.hiddenSpecialistThreadIds,
+        dismissedSlugs: nextDismissed,
       });
       return {
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,
+        dismissedSlugs: nextDismissed,
       };
     });
   },
 
   ensureCreaturePlaceholder: (slug, displayName) => {
-    const existing = get().creaturesBySlug[slug];
+    const state = get();
+    const existing = state.creaturesBySlug[slug];
     if (existing) {
+      if (state.dismissedSlugs[slug]) {
+        set((curr) => {
+          const nextDismissed = { ...curr.dismissedSlugs };
+          delete nextDismissed[slug];
+          writePersistedState({
+            creaturesBySlug: curr.creaturesBySlug,
+            orderedSlugs: curr.orderedSlugs,
+            hiddenSpecialistThreadIds: curr.hiddenSpecialistThreadIds,
+            dismissedSlugs: nextDismissed,
+          });
+          return { dismissedSlugs: nextDismissed };
+        });
+      }
       return existing;
     }
     const created = formatPlaceholderCreatureEntry(slug, displayName);
-    get().openCreatureThread(created);
+    state.openCreatureThread(created);
     return created;
   },
 
@@ -323,9 +386,15 @@ export const useCreatureShellStore = create<CreatureShellStoreState>((set, get) 
     set((state) => {
       const existing =
         state.creaturesBySlug[slug] ?? formatPlaceholderCreatureEntry(slug, patch.displayName);
+      const definedPatch: Partial<CreatureThreadEntry> = {};
+      for (const [key, value] of Object.entries(patch)) {
+        if (value !== undefined) {
+          (definedPatch as Record<string, unknown>)[key] = value;
+        }
+      }
       const updated: CreatureThreadEntry = {
         ...existing,
-        ...patch,
+        ...definedPatch,
         kind: "creature-studio",
         creatureSlug: slug,
         t3ThreadId: existing.t3ThreadId,
@@ -341,6 +410,7 @@ export const useCreatureShellStore = create<CreatureShellStoreState>((set, get) 
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,
         hiddenSpecialistThreadIds: state.hiddenSpecialistThreadIds,
+        dismissedSlugs: state.dismissedSlugs,
       });
       return {
         creaturesBySlug: nextBySlug,
@@ -383,6 +453,7 @@ export const useCreatureShellStore = create<CreatureShellStoreState>((set, get) 
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,
         hiddenSpecialistThreadIds: nextHidden,
+        dismissedSlugs: state.dismissedSlugs,
       });
       return {
         creaturesBySlug: nextBySlug,
@@ -397,11 +468,95 @@ export const useCreatureShellStore = create<CreatureShellStoreState>((set, get) 
       const nextBySlug = { ...state.creaturesBySlug };
       delete nextBySlug[slug];
       const nextOrdered = state.orderedSlugs.filter((item) => item !== slug);
+      const nextDismissed: Record<string, true> = {
+        ...state.dismissedSlugs,
+        [slug]: true,
+      };
       writePersistedState({
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,
         hiddenSpecialistThreadIds: state.hiddenSpecialistThreadIds,
+        dismissedSlugs: nextDismissed,
       });
+      return {
+        creaturesBySlug: nextBySlug,
+        orderedSlugs: nextOrdered,
+        dismissedSlugs: nextDismissed,
+      };
+    });
+  },
+
+  syncCreaturesFromDaemon: (summaries) => {
+    if (summaries.length === 0) return;
+    set((state) => {
+      let changed = false;
+      const nextBySlug = { ...state.creaturesBySlug };
+      const nextOrdered = [...state.orderedSlugs];
+
+      for (const summary of summaries) {
+        if (!summary || typeof summary.slug !== "string" || summary.slug.length === 0) {
+          continue;
+        }
+        if (state.dismissedSlugs[summary.slug]) {
+          continue;
+        }
+
+        const existing = nextBySlug[summary.slug];
+        if (!existing) {
+          nextBySlug[summary.slug] = buildCreatureThreadEntry(summary);
+          if (!nextOrdered.includes(summary.slug)) {
+            nextOrdered.push(summary.slug);
+          }
+          changed = true;
+          continue;
+        }
+
+        const fresh = buildCreatureThreadEntry(summary, undefined, existing);
+        const summaryHasLiveCounts =
+          summary.workingCount !== undefined || summary.reviewCount !== undefined;
+        const existingIsPlaceholder = existing.summaryLabel === "Connecting…";
+        const existingHasLiveActiveState =
+          existing.workingCount > 0 ||
+          existing.reviewCount > 0 ||
+          existing.sidebarStatus === "working" ||
+          existing.sidebarStatus === "error";
+        const summaryClearsActiveState =
+          (summary.activeStages?.length ?? 0) === 0 && summary.updatedAt > existing.updatedAt;
+        const useFreshStatus =
+          summaryHasLiveCounts ||
+          existingIsPlaceholder ||
+          !existingHasLiveActiveState ||
+          summaryClearsActiveState;
+
+        const merged: CreatureThreadEntry = {
+          ...fresh,
+          workingCount: useFreshStatus ? fresh.workingCount : existing.workingCount,
+          reviewCount: useFreshStatus ? fresh.reviewCount : existing.reviewCount,
+          summaryLabel: useFreshStatus ? fresh.summaryLabel : existing.summaryLabel,
+          sidebarStatus: useFreshStatus ? fresh.sidebarStatus : existing.sidebarStatus,
+        };
+
+        if (!areCreatureEntriesEqual(existing, merged)) {
+          nextBySlug[summary.slug] = merged;
+          changed = true;
+        }
+        if (!nextOrdered.includes(summary.slug)) {
+          nextOrdered.push(summary.slug);
+          changed = true;
+        }
+      }
+
+      if (!changed) {
+        return state;
+      }
+
+      writePersistedState({
+        creaturesBySlug: nextBySlug,
+        orderedSlugs: nextOrdered,
+        hiddenSpecialistThreadIds: state.hiddenSpecialistThreadIds,
+        dismissedSlugs: state.dismissedSlugs,
+      });
+
       return {
         creaturesBySlug: nextBySlug,
         orderedSlugs: nextOrdered,

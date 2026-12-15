@@ -390,8 +390,9 @@ export interface CreateCreatureRequest {
 
 export interface SeedDemoResponse {
   seeded: boolean;
-  slug: string;
-  state: CreatureState;
+  slug?: string;
+  state?: CreatureState;
+  creature?: HydratedCreature;
 }
 
 export interface HydratedCreature {
@@ -416,41 +417,43 @@ export interface HydratedCreature {
 
 export interface BridgeReadyPayload {
   bridgeNonce: string;
-  t3ThreadId: string;
+  t3ThreadId: string | null;
   protocolVersion: "2.1";
-  currentStage: StageId;
-  activeStages: StageId[];
-  activeVersion: string | null;
-  sidebarStatus: SidebarStatus;
-  workingCount: number;
-  reviewCount: number;
-  summaryLabel: string;
-  thumbnailUrl: string | null;
+  currentStage?: StageId;
+  activeStages?: StageId[];
+  activeVersion?: string | null;
+  sidebarStatus?: SidebarStatus;
+  workingCount?: number;
+  reviewCount?: number;
+  summaryLabel?: string;
+  thumbnailUrl?: string | null;
+}
+
+export interface StageDispatchContextPaths {
+  manifestPath: string;
+  stylePackPath: string;
+  stageDir: string;
+  targetVersionDir: string;
+  liveDir: string;
+  parentVersionDir?: string | null;
+  upstreamArtifactDirs: Partial<Record<StageId, string>>;
 }
 
 export interface StageDispatchPayload {
   bridgeNonce: string;
-  dispatchId: string;
-  t3ThreadId: string;
+  dispatchId?: string;
+  t3ThreadId?: string;
   stageId: StageId;
   subAssetKey?: string;
-  targetVersion: string;
-  parentVersion: string | null;
-  upstreamVersions: Partial<Record<StageId, string>>;
+  targetVersion?: string;
+  parentVersion?: string | null;
+  upstreamVersions?: Partial<Record<StageId, string>>;
   notes?: string;
   feedback?: FeedbackRecord | null;
   modelOverride?: string;
   stylePackVersion?: string;
   stylePackHash?: string;
-  contextPaths: {
-    manifestPath: string;
-    stylePackPath: string;
-    stageDir: string;
-    targetVersionDir: string;
-    liveDir: string;
-    parentVersionDir?: string | null;
-    upstreamArtifactDirs: Partial<Record<StageId, string>>;
-  };
+  contextPaths?: Partial<StageDispatchContextPaths>;
 }
 
 export interface StageChatSendPayload {
@@ -477,7 +480,7 @@ export interface SidebarStatusPayload {
   status: SidebarStatus;
   stale: boolean;
   staleStageCount: number;
-  thumbnailUrl: string | null;
+  thumbnailUrl?: string | null;
   updatedAt: string;
 }
 

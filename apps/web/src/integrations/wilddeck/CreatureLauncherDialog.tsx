@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
+import { toastManager } from "~/components/ui/toast";
 import {
   CREATURE_ARCHETYPES,
   CREATURE_STUDIO_START_COMMAND,
@@ -34,6 +35,46 @@ import {
 } from "./creatureCommandHandler";
 import { useCreatureShellStore } from "./creatureShellStore";
 
+interface LauncherProbeResult {
+  readonly daemonOnline: boolean;
+  readonly daemonError: string | null;
+  readonly creatures: CreatureSummary[];
+  readonly listError: string | null;
+}
+
+async function loadLauncherCreatures(): Promise<LauncherProbeResult> {
+  const daemon = await ensureCreatureDaemon();
+  if (!daemon.running) {
+    return {
+      daemonOnline: false,
+      daemonError: daemon.error ?? "Creature Studio daemon is offline.",
+      creatures: [],
+      listError: null,
+    };
+  }
+
+  try {
+    const list = await fetchCreaturesList(daemon.baseUrl);
+    useCreatureShellStore.getState().syncCreaturesFromDaemon(list);
+    return {
+      daemonOnline: true,
+      daemonError: null,
+      creatures: list,
+      listError: null,
+    };
+  } catch (error) {
+    return {
+      daemonOnline: true,
+      daemonError: null,
+      creatures: [],
+      listError:
+        error instanceof Error
+          ? error.message
+          : `Failed to load creatures from ${daemon.baseUrl}/api/creatures.`,
+    };
+  }
+}
+
 export function CreatureLauncherDialog() {
   const router = useRouter();
   const open = useCreatureShellStore((state) => state.launcherOpen);
@@ -43,6 +84,7 @@ export function CreatureLauncherDialog() {
   const [daemonOnline, setDaemonOnline] = useState<boolean | null>(null);
   const [daemonError, setDaemonError] = useState<string | null>(null);
   const [creatures, setCreatures] = useState<CreatureSummary[]>([]);
+  const [listError, setListError] = useState<string | null>(null);
   const [slugInput, setSlugInput] = useState("");
   const [displayNameInput, setDisplayNameInput] = useState("");
   const [archetype, setArchetype] = useState<CreatureArchetype>("quadruped");
@@ -53,19 +95,21 @@ export function CreatureLauncherDialog() {
   const runDaemonProbe = (isCancelled: () => boolean = () => false) => {
     setLoading(true);
     setDaemonError(null);
-    return ensureCreatureDaemon()
-      .then(async (daemon) => {
+    setListError(null);
+    return loadLauncherCreatures()
+      .then((result) => {
         if (isCancelled()) return;
-        setDaemonOnline(daemon.running);
-        if (!daemon.running) {
-          setCreatures([]);
-          setDaemonError(daemon.error ?? "Creature Studio daemon is offline.");
-          return;
-        }
-        const list = await fetchCreaturesList(daemon.baseUrl).catch(() => []);
-        if (!isCancelled()) {
-          setCreatures(list);
-        }
+        setDaemonOnline(result.daemonOnline);
+        setDaemonError(result.daemonError);
+        setCreatures(result.creatures);
+        setListError(result.listError);
+      })
+      .catch((error: unknown) => {
+        if (isCancelled()) return;
+        setCreatures([]);
+        setListError(
+          error instanceof Error ? error.message : "Failed to query Creature Studio daemon.",
+        );
       })
       .finally(() => {
         if (!isCancelled()) setLoading(false);
@@ -76,20 +120,29 @@ export function CreatureLauncherDialog() {
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    void ensureCreatureDaemon().then(async (daemon) => {
-      if (cancelled) return;
-      setDaemonOnline(daemon.running);
-      if (!daemon.running) {
-        setCreatures([]);
-        setDaemonError(daemon.error ?? "Creature Studio daemon is offline.");
-        return;
-      }
-      const list = await fetchCreaturesList(daemon.baseUrl).catch(() => []);
-      if (!cancelled) {
+    void Promise.resolve()
+      .then(async () => {
+        if (cancelled) return;
+        setLoading(true);
         setDaemonError(null);
-        setCreatures(list);
-      }
-    });
+        setListError(null);
+        const result = await loadLauncherCreatures();
+        if (cancelled) return;
+        setDaemonOnline(result.daemonOnline);
+        setDaemonError(result.daemonError);
+        setCreatures(result.creatures);
+        setListError(result.listError);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setCreatures([]);
+        setListError(
+          error instanceof Error ? error.message : "Failed to query Creature Studio daemon.",
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -97,7 +150,8 @@ export function CreatureLauncherDialog() {
 
   const handleCreate = (event: React.FormEvent) => {
     event.preventDefault();
-    const resolvedSlug = normalizeCreatureSlug(slugInput || displayNameInput);
+    const slugCandidate = slugInput.trim() || displayNameInput.trim();
+    const resolvedSlug = normalizeCreatureSlug(slugCandidate);
     if (!resolvedSlug) return;
     setSubmitting(true);
     void createAndOpenCreature(
@@ -111,9 +165,19 @@ export function CreatureLauncherDialog() {
       },
       router,
     )
-      .then(() => {
-        setSlugInput("");
-        setDisplayNameInput("");
+      .then((created) => {
+        if (created) {
+          setSlugInput("");
+          setDisplayNameInput("");
+        }
+      })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: `Failed to create creature "${resolvedSlug}"`,
+          description:
+            error instanceof Error ? error.message : "Unexpected error creating creature.",
+        });
       })
       .finally(() => {
         setSubmitting(false);
@@ -122,9 +186,18 @@ export function CreatureLauncherDialog() {
 
   const handleSeedDemo = () => {
     setSubmitting(true);
-    void seedAndOpenDemoCreature(router).finally(() => {
-      setSubmitting(false);
-    });
+    void seedAndOpenDemoCreature(router)
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: "Failed to seed demo creature",
+          description:
+            error instanceof Error ? error.message : "Unexpected error seeding demo creature.",
+        });
+      })
+      .finally(() => {
+        setSubmitting(false);
+      });
   };
 
   return (
@@ -208,6 +281,14 @@ export function CreatureLauncherDialog() {
                 <div className="rounded-md border border-border p-4 text-center text-xs text-muted-foreground">
                   Loading creatures from WildDeck Creature Studio…
                 </div>
+              ) : listError ? (
+                <div
+                  role="alert"
+                  className="rounded-md border border-destructive/30 bg-destructive/8 p-3 text-xs text-destructive"
+                >
+                  <div className="font-medium">Failed to load existing creatures</div>
+                  <div className="mt-1 text-2xs text-foreground/80">{listError}</div>
+                </div>
               ) : creatures.length === 0 ? (
                 <div className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
                   No creatures found yet. Click <strong>Seed Demo</strong> or create a new creature
@@ -219,7 +300,18 @@ export function CreatureLauncherDialog() {
                     <button
                       key={creature.slug}
                       type="button"
-                      onClick={() => void openCreatureBySlug(creature.slug, router)}
+                      onClick={() =>
+                        void openCreatureBySlug(creature.slug, router).catch((error: unknown) => {
+                          toastManager.add({
+                            type: "error",
+                            title: `Failed to open creature "${creature.slug}"`,
+                            description:
+                              error instanceof Error
+                                ? error.message
+                                : "Unexpected error opening creature.",
+                          });
+                        })
+                      }
                       className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-left transition-colors hover:bg-accent/50"
                     >
                       <div className="min-w-0">
