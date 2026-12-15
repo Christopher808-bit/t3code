@@ -6402,11 +6402,23 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* git(cwd, ["fetch", "origin"]);
         const initial = yield* snapshot;
         assert.isNotNull(initial);
+        const traced = yield* snapshot.pipe(
+          Effect.provideService(HostProcess.Environment, {
+            ...(yield* HostProcess.Environment),
+            GIT_TRACE: "1",
+            GIT_TRACE_SETUP: "1",
+            GIT_TRACE_PERFORMANCE: "1",
+          }),
+        );
+        assert.equal(traced, initial);
+        yield* git(cwd, ["update-ref", "refs/t3/orchestration-v2/checkpoints/thread/turn", "HEAD"]);
+        assert.equal(yield* snapshot, initial);
         yield* git(cwd, ["fetch", "origin"]);
         assert.equal(yield* snapshot, initial);
 
         yield* git(cwd, ["branch", "same-commit"]);
         const beforeCheckout = yield* snapshot;
+        assert.notEqual(beforeCheckout, initial);
         const refsBeforeCheckout = yield* git(cwd, ["show-ref", "--head"]);
         yield* git(cwd, ["checkout", "same-commit"]);
         assert.equal(yield* git(cwd, ["show-ref", "--head"]), refsBeforeCheckout);
