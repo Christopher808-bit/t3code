@@ -26,17 +26,23 @@ import { projectEnvironment } from "~/state/projects";
 import { readEnvironmentScope } from "~/state/session";
 import { environmentThreadStateAtom, threadEnvironment } from "~/state/threads";
 import {
+  CANONICAL_STAGE_IDS,
   STAGE_DEPENDENCIES,
   STAGE_MODEL_MATRIX,
   WILDDECK_WORKSPACE_ROOT,
+  deriveMultiTrackSidebarStatus,
   type ActiveStageRunInfo,
   type ChatEntry,
   type HostToCreatureMessage,
+  type HydratedCreature,
+  type LiveMeta,
   type ModelRouteSpec,
+  type ReasoningEffort,
   type StageChatSendPayload,
   type StageDispatchContextPaths,
   type StageDispatchPayload,
   type StageId,
+  type StageStopPayload,
   type StylePack,
 } from "./contract";
 import {
@@ -44,6 +50,168 @@ import {
   makeSubAssetBindKey,
   useCreatureShellStore,
 } from "./creatureShellStore";
+
+export interface ProviderDescriptorLike {
+  readonly driver: string;
+  readonly instanceId: ProviderInstanceId;
+  readonly enabled: boolean;
+}
+
+export function resolveModelSelectionFromProviders(
+  providers: ReadonlyArray<ProviderDescriptorLike>,
+  route: ModelRouteSpec,
+): ModelSelection {
+  const matched =
+    providers.find(
+      (provider) =>
+        provider.enabled &&
+        (provider.driver === route.provider || provider.instanceId === route.provider),
+    ) ??
+    providers.find(
+      (provider) => provider.driver === route.provider || provider.instanceId === route.provider,
+    );
+
+  const options = Object.entries(route.options)
+    .filter((entry): entry is [string, string | boolean] => entry[1] !== undefined)
+    .map(([id, value]) => ({ id, value }));
+
+  return {
+    instanceId: matched?.instanceId ?? ProviderInstanceId.make(route.provider),
+    model: route.model,
+    options,
+  };
+}
+
+function resolveRouteReasoningEffort(route: ModelRouteSpec): ReasoningEffort {
+  const raw = route.options.reasoningEffort ?? route.options.thought_level;
+  if (raw === "low" || raw === "medium" || raw === "high") {
+    return raw;
+  }
+  return "high";
+}
+
+function unwrapCreatureResponse(raw: unknown): HydratedCreature | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const candidate =
+    record.creature && typeof record.creature === "object"
+      ? (record.creature as Partial<HydratedCreature>)
+      : (record as Partial<HydratedCreature>);
+  if (candidate.manifest && candidate.state && candidate.stages) {
+    return candidate as HydratedCreature;
+  }
+  return null;
+}
+
+function syncSidebarStatusFromHydratedCreature(
+  creatureSlug: string,
+  hydrated: HydratedCreature,
+): void {
+  const store = useCreatureShellStore.getState();
+  if (!store.creaturesBySlug[creatureSlug]) return;
+  const liveStatuses: Partial<Record<StageId, LiveMeta["status"]>> = {};
+  for (const stageId of CANONICAL_STAGE_IDS) {
+    liveStatuses[stageId] = hydrated.stages[stageId]?.live.meta?.status;
+  }
+  const derived = deriveMultiTrackSidebarStatus(hydrated.state.stages, liveStatuses);
+  const focused = hydrated.state.stages[hydrated.state.currentStage];
+  store.updateSidebarStatus(creatureSlug, {
+    displayName: hydrated.manifest.displayName,
+    currentStage: hydrated.state.currentStage,
+    activeStages: derived.activeStages,
+    workingCount: derived.workingCount,
+    reviewCount: derived.reviewCount,
+    summaryLabel: derived.summaryLabel,
+    activeVersion: focused?.activeVersion ?? null,
+    approvedVersion: focused?.approvedVersion ?? null,
+    sidebarStatus: derived.status,
+    updatedAt: focused?.updatedAt ?? hydrated.manifest.createdAt,
+  });
+}
+
+async function stopDaemonStageBestEffort(
+  daemonBaseUrl: string,
+  creatureSlug: string,
+  stageId: StageId,
+  reason: string,
+  message?: string,
+): Promise<HydratedCreature | null> {
+  try {
+    const res = await fetch(
+      `${daemonBaseUrl}/api/creatures/${encodeURIComponent(creatureSlug)}/stages/${encodeURIComponent(stageId)}/stop`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reason,
+          ...(message ? { message } : {}),
+        }),
+        signal: AbortSignal.timeout(3_000),
+      },
+    );
+    if (!res.ok) return null;
+    const raw = await res.json().catch(() => null);
+    return unwrapCreatureResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchHydratedCreatureBestEffort(
+  daemonBaseUrl: string,
+  creatureSlug: string,
+): Promise<HydratedCreature | null> {
+  try {
+    const res = await fetch(`${daemonBaseUrl}/api/creatures/${encodeURIComponent(creatureSlug)}`, {
+      signal: AbortSignal.timeout(3_000),
+    });
+    if (!res.ok) return null;
+    const raw = await res.json().catch(() => null);
+    return unwrapCreatureResponse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function verifyAndUnstickDaemonStage(opts: {
+  daemonBaseUrl: string;
+  creatureSlug: string;
+  stageId: StageId;
+  isDisposed: () => boolean;
+  reason: string;
+  message: string;
+}): Promise<void> {
+  if (opts.isDisposed()) return;
+  const hydrated = await fetchHydratedCreatureBestEffort(opts.daemonBaseUrl, opts.creatureSlug);
+  if (!hydrated || opts.isDisposed()) return;
+
+  let latestHydrated: HydratedCreature = hydrated;
+  if (hydrated.state.stages[opts.stageId]?.status === "running") {
+    const stopped = await stopDaemonStageBestEffort(
+      opts.daemonBaseUrl,
+      opts.creatureSlug,
+      opts.stageId,
+      opts.reason,
+      opts.message,
+    );
+    if (opts.isDisposed()) return;
+    if (stopped) {
+      latestHydrated = stopped;
+    } else {
+      const refreshed = await fetchHydratedCreatureBestEffort(
+        opts.daemonBaseUrl,
+        opts.creatureSlug,
+      );
+      if (refreshed) {
+        latestHydrated = refreshed;
+      }
+    }
+  }
+
+  if (!opts.isDisposed()) {
+    syncSidebarStatusFromHydratedCreature(opts.creatureSlug, latestHydrated);
+  }
+}
 
 export interface NormalizedStageDispatchPayload extends StageDispatchPayload {
   readonly targetVersion: string;
@@ -227,6 +395,19 @@ class StageDispatcher {
     }
   }
 
+  private resolveSafeTargetEnvironmentId(): EnvironmentId | null {
+    try {
+      const primary = readPrimaryEnvironmentId();
+      const connected = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
+      const chosen =
+        (primary && connected.includes(primary) ? primary : null) ?? connected[0] ?? primary;
+      if (!chosen) return null;
+      return readEnvironmentScope(chosen, AuthOrchestrationOperateScope) ? chosen : null;
+    } catch {
+      return null;
+    }
+  }
+
   private resolveTargetEnvironmentId(): EnvironmentId {
     const primary = readPrimaryEnvironmentId();
     const connected = appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom);
@@ -272,20 +453,11 @@ class StageDispatcher {
       : new Error("No project available in T3 environment for WildDeck specialist thread.");
   }
 
-  private resolveCodexModelSelection(
+  private resolveModelSelection(
     environmentId: EnvironmentId,
     route: ModelRouteSpec,
   ): ModelSelection {
-    const providers = readEnvironmentProviders(environmentId) ?? [];
-    const codexProvider =
-      providers.find((provider) => provider.driver === "codex" && provider.enabled) ??
-      providers.find((provider) => provider.driver === "codex");
-
-    return {
-      instanceId: codexProvider?.instanceId ?? ProviderInstanceId.make("codex"),
-      model: route.model,
-      options: [{ id: "reasoningEffort", value: route.options.reasoningEffort }],
-    };
+    return resolveModelSelectionFromProviders(readEnvironmentProviders(environmentId) ?? [], route);
   }
 
   private async fetchStylePack(daemonBaseUrl: string): Promise<StylePack | null> {
@@ -305,105 +477,120 @@ class StageDispatcher {
   ): Promise<{ threadId: ThreadId; environmentId: EnvironmentId }> {
     const payload = normalizeStageDispatchPayload(creatureSlug, rawPayload);
     const route = this.resolveModelRoute(payload.stageId, payload.modelOverride);
-    const stylePack = await this.fetchStylePack(daemonBaseUrl);
-    const environmentId = this.resolveTargetEnvironmentId();
-    const projectId = await this.resolveWildDeckProjectId(environmentId);
-    const modelSelection = this.resolveCodexModelSelection(environmentId, route);
-
+    const routeEffort = resolveRouteReasoningEffort(route);
     const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
-    const threadId = newThreadId();
-    const messageId = newMessageId();
-    const createdAt = new Date().toISOString();
-    const title = `${creatureSlug} · ${payload.stageId}${
-      payload.subAssetKey ? `/${payload.subAssetKey}` : ""
-    } (${payload.targetVersion})`;
-    const prompt = buildSmallContextStagePrompt(creatureSlug, payload, route, stylePack);
+    let threadId: ThreadId | null = null;
 
-    this.suppressedBridgeMessageIds.add(messageId);
-    this.boundEnvironmentsByThreadId.set(threadId, environmentId);
+    try {
+      const stylePack = await this.fetchStylePack(daemonBaseUrl);
+      const environmentId = this.resolveTargetEnvironmentId();
+      const projectId = await this.resolveWildDeckProjectId(environmentId);
+      const modelSelection = this.resolveModelSelection(environmentId, route);
 
-    this.activeRuns.set(runKey, {
-      creatureSlug,
-      stageId: payload.stageId,
-      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
-      targetVersion: payload.targetVersion,
-      threadId,
-      model: route.model,
-      reasoningEffort: route.options.reasoningEffort,
-      startedAt: createdAt,
-    });
+      threadId = newThreadId();
+      const messageId = newMessageId();
+      const createdAt = new Date().toISOString();
+      const title = `${creatureSlug} · ${payload.stageId}${
+        payload.subAssetKey ? `/${payload.subAssetKey}` : ""
+      } (${payload.targetVersion})`;
+      const prompt = buildSmallContextStagePrompt(creatureSlug, payload, route, stylePack);
 
-    useCreatureShellStore.getState().bindStageThread(creatureSlug, {
-      environmentId,
-      threadId,
-      stageId: payload.stageId,
-      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
-      targetVersion: payload.targetVersion,
-      model: route.model,
-      reasoningEffort: route.options.reasoningEffort,
-      boundAt: createdAt,
-    });
+      this.suppressedBridgeMessageIds.add(messageId);
+      this.boundEnvironmentsByThreadId.set(threadId, environmentId);
 
-    this.attachThreadMirror({
-      creatureSlug,
-      stageId: payload.stageId,
-      environmentId,
-      threadId,
-      daemonBaseUrl,
-      runKey,
-      model: route.model,
-      ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
-    });
-
-    this.emitToPane(creatureSlug, {
-      source: "t3-shell",
-      type: "stage.threadBound",
-      creatureSlug,
-      payload: {
+      this.activeRuns.set(runKey, {
+        creatureSlug,
         stageId: payload.stageId,
         ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
         targetVersion: payload.targetVersion,
         threadId,
-        provider: route.provider,
         model: route.model,
-        reasoningEffort: route.options.reasoningEffort,
-        boundAt: createdAt,
-      },
-    });
+        reasoningEffort: routeEffort,
+        startedAt: createdAt,
+      });
 
-    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
-      environmentId,
-      input: {
+      useCreatureShellStore.getState().bindStageThread(creatureSlug, {
+        environmentId,
         threadId,
-        message: {
-          messageId,
-          role: "user",
-          text: prompt,
-          attachments: [],
-        },
-        modelSelection,
-        titleSeed: title,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        bootstrap: {
-          createThread: {
-            projectId,
-            title,
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            createdAt,
-          },
-        },
-        createdAt,
-      },
-    });
+        stageId: payload.stageId,
+        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+        targetVersion: payload.targetVersion,
+        model: route.model,
+        reasoningEffort: routeEffort,
+        boundAt: createdAt,
+      });
 
-    if (result._tag === "Failure") {
+      this.attachThreadMirror({
+        creatureSlug,
+        stageId: payload.stageId,
+        environmentId,
+        threadId,
+        daemonBaseUrl,
+        runKey,
+        model: route.model,
+        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+      });
+
+      this.emitToPane(creatureSlug, {
+        source: "t3-shell",
+        type: "stage.threadBound",
+        creatureSlug,
+        payload: {
+          stageId: payload.stageId,
+          ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+          targetVersion: payload.targetVersion,
+          threadId,
+          provider: route.provider,
+          model: route.model,
+          reasoningEffort: routeEffort,
+          boundAt: createdAt,
+        },
+      });
+
+      const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
+        environmentId,
+        input: {
+          threadId,
+          message: {
+            messageId,
+            role: "user",
+            text: prompt,
+            attachments: [],
+          },
+          modelSelection,
+          titleSeed: title,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId,
+              title,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt,
+            },
+          },
+          createdAt,
+        },
+      });
+
+      if (result._tag === "Failure") {
+        const failure = squashAtomCommandFailure(result);
+        throw failure instanceof Error
+          ? failure
+          : new Error("Failed to dispatch specialist thread");
+      }
+
+      return { threadId, environmentId };
+    } catch (error) {
       this.activeRuns.delete(runKey);
-      const error = squashAtomCommandFailure(result);
+      if (threadId) {
+        this.mirrorCleanups.get(threadId)?.();
+        this.mirrorCleanups.delete(threadId);
+      }
       const errorMessage =
         error instanceof Error ? error.message : "Failed to dispatch specialist thread";
       this.emitToPane(creatureSlug, {
@@ -413,15 +600,91 @@ class StageDispatcher {
         payload: {
           stageId: payload.stageId,
           ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
-          threadId,
+          threadId: threadId ?? "",
           eventKind: "error",
           errorMessage,
         },
       });
+      const stopped = await stopDaemonStageBestEffort(
+        daemonBaseUrl,
+        creatureSlug,
+        payload.stageId,
+        "dispatch_error",
+        errorMessage,
+      );
+      if (stopped) {
+        syncSidebarStatusFromHydratedCreature(creatureSlug, stopped);
+      }
       throw error instanceof Error ? error : new Error(errorMessage);
     }
+  }
 
-    return { threadId, environmentId };
+  public async stopStage(
+    creatureSlug: string,
+    payload: Pick<StageStopPayload, "stageId" | "subAssetKey" | "threadId" | "reason">,
+    daemonBaseUrl: string,
+  ): Promise<void> {
+    const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
+    const activeRun = this.activeRuns.get(runKey);
+    const bound = getBoundStageThreadRef(creatureSlug, payload.stageId, payload.subAssetKey);
+    const targetThreadId =
+      (activeRun?.threadId as ThreadId | undefined) ??
+      bound?.threadId ??
+      (typeof payload.threadId === "string" && payload.threadId.length > 0
+        ? (payload.threadId as ThreadId)
+        : undefined);
+
+    const environmentId =
+      (targetThreadId ? this.boundEnvironmentsByThreadId.get(targetThreadId) : undefined) ??
+      bound?.environmentId ??
+      this.resolveSafeTargetEnvironmentId();
+
+    if (targetThreadId) {
+      this.mirrorCleanups.get(targetThreadId)?.();
+      this.mirrorCleanups.delete(targetThreadId);
+    }
+    this.activeRuns.delete(runKey);
+
+    if (targetThreadId && environmentId) {
+      try {
+        await runAtomCommand(appAtomRegistry, threadEnvironment.interruptTurn, {
+          environmentId,
+          input: { threadId: targetThreadId },
+        });
+      } catch {
+        // Ignore if thread is already idle, closed, or unavailable.
+      }
+    }
+
+    this.emitToPane(creatureSlug, {
+      source: "t3-shell",
+      type: "stage.chat.event",
+      creatureSlug,
+      payload: {
+        stageId: payload.stageId,
+        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+        threadId: targetThreadId ?? "",
+        eventKind: "status",
+        status: "stopped",
+        statusText: "Stopped by user",
+      },
+    });
+
+    const stopped = await stopDaemonStageBestEffort(
+      daemonBaseUrl,
+      creatureSlug,
+      payload.stageId,
+      payload.reason ?? "user_stop",
+      "Stopped by user",
+    );
+    if (stopped) {
+      syncSidebarStatusFromHydratedCreature(creatureSlug, stopped);
+    } else {
+      const refreshed = await fetchHydratedCreatureBestEffort(daemonBaseUrl, creatureSlug);
+      if (refreshed) {
+        syncSidebarStatusFromHydratedCreature(creatureSlug, refreshed);
+      }
+    }
   }
 
   public async forwardUserChatMessage(
@@ -466,7 +729,7 @@ class StageDispatcher {
     this.suppressedBridgeMessageIds.add(messageId);
 
     const route = this.resolveModelRoute(payload.stageId);
-    const modelSelection = this.resolveCodexModelSelection(environmentId, route);
+    const modelSelection = this.resolveModelSelection(environmentId, route);
     const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
       environmentId,
       input: {
@@ -521,6 +784,9 @@ class StageDispatcher {
     const streamedLengths = new Map<string, number>();
     const committedItemIds = new Set<string>();
     const settledRunIds = new Set<string>();
+    let disposed = false;
+    let observedWorking = false;
+    let settledCheckKey: string | null = null;
 
     const commitEntry = async (entry: ChatEntry) => {
       try {
@@ -565,7 +831,7 @@ class StageDispatcher {
         unknown
       >,
     ) => {
-      if (!AsyncResult.isSuccess(result)) return;
+      if (disposed || !AsyncResult.isSuccess(result)) return;
       const projection = Option.getOrNull(result.value.data);
       if (!projection) return;
 
@@ -650,13 +916,23 @@ class StageDispatcher {
       }
 
       const anyRunning = projection.runs.some((run) => isRunActive(run.status));
+      const anySessionWorking = projection.providerSessions.some(
+        (session) =>
+          session.status === "starting" ||
+          session.status === "running" ||
+          session.status === "waiting",
+      );
+      const anyWorking = anyRunning || anySessionWorking;
+      if (anyWorking) {
+        observedWorking = true;
+        settledCheckKey = null;
+      }
+
       const latestRun = projection.runs.at(-1);
-      if (
-        latestRun &&
-        !anyRunning &&
-        isRunTerminal(latestRun.status) &&
-        !settledRunIds.has(latestRun.id)
-      ) {
+      const latestRunTerminal = Boolean(
+        latestRun && !anyRunning && isRunTerminal(latestRun.status),
+      );
+      if (latestRun && latestRunTerminal && !settledRunIds.has(latestRun.id)) {
         settledRunIds.add(latestRun.id);
         this.activeRuns.delete(opts.runKey);
 
@@ -671,6 +947,20 @@ class StageDispatcher {
               threadId: opts.threadId,
               eventKind: "error",
               errorMessage: "Specialist thread failed",
+            },
+          });
+        } else if (latestRun.status === "interrupted" || latestRun.status === "cancelled") {
+          this.emitToPane(opts.creatureSlug, {
+            source: "t3-shell",
+            type: "stage.chat.event",
+            creatureSlug: opts.creatureSlug,
+            payload: {
+              stageId: opts.stageId,
+              ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+              threadId: opts.threadId,
+              eventKind: "status",
+              status: "stopped",
+              statusText: "Specialist run interrupted",
             },
           });
         } else {
@@ -688,12 +978,40 @@ class StageDispatcher {
           });
         }
       }
+
+      const anySessionSettled = projection.providerSessions.some(
+        (session) =>
+          session.status === "error" || session.status === "stopped" || session.status === "ready",
+      );
+      const settledAfterWorking =
+        observedWorking && !anyWorking && (latestRunTerminal || anySessionSettled);
+      const nextCheckKey = latestRunTerminal
+        ? `run:${latestRun!.id}:${latestRun!.status}`
+        : settledAfterWorking
+          ? `session:${String(projection.updatedAt)}`
+          : null;
+
+      if (nextCheckKey && settledCheckKey !== nextCheckKey) {
+        settledCheckKey = nextCheckKey;
+        if (!anyWorking) {
+          this.activeRuns.delete(opts.runKey);
+        }
+        void verifyAndUnstickDaemonStage({
+          daemonBaseUrl: opts.daemonBaseUrl,
+          creatureSlug: opts.creatureSlug,
+          stageId: opts.stageId,
+          isDisposed: () => disposed,
+          reason: "turn_completed_without_commit",
+          message: "Specialist turn finished before committing stage output",
+        });
+      }
     };
 
     const unsubscribe = appAtomRegistry.subscribe(stateAtom, handleSnapshot);
     handleSnapshot(appAtomRegistry.get(stateAtom));
 
     this.mirrorCleanups.set(opts.threadId, () => {
+      disposed = true;
       unsubscribe();
       unmount();
     });
@@ -754,7 +1072,7 @@ function buildStylePackPromptSection(stageId: StageId, stylePack: StylePack | nu
   return lines.filter((line): line is string => line !== null).join("\n");
 }
 
-function buildSmallContextStagePrompt(
+export function buildSmallContextStagePrompt(
   creatureSlug: string,
   rawPayload: StageDispatchPayload,
   route: ModelRouteSpec,
@@ -764,6 +1082,20 @@ function buildSmallContextStagePrompt(
   const is3DStage = (
     ["03_master_3d", "04_retopo_bake", "05_rig", "06_animations"] as StageId[]
   ).includes(payload.stageId);
+
+  const routeOptionsLabel = Object.entries(route.options)
+    .filter(([, value]) => value !== undefined)
+    .map(([id, value]) => `${id}=${String(value)}`)
+    .join(", ");
+
+  const robloxPreflightSection =
+    payload.stageId === "10a_roblox_staging" || payload.stageId === "10b_roblox_main"
+      ? [
+          "",
+          "## MANDATORY STEP 0 PREFLIGHT",
+          "First call `roblox_studio` MCP `list_roblox_studios`. If the returned `studios` list is empty `[]`, STOP IMMEDIATELY: do NOT retry or loop. Inform the user clearly: 'Roblox Studio is not running or not connected via MCP. Open WildDeck_CreatureSandbox in Roblox Studio first, then re-run this stage.' and exit immediately.",
+        ].join("\n")
+      : null;
 
   const upstreamLines = Object.entries(payload.contextPaths.upstreamArtifactDirs)
     .map(
@@ -776,10 +1108,11 @@ function buildSmallContextStagePrompt(
     `# WildDeck Specialist Task: ${creatureSlug} / ${payload.stageId}`,
     payload.subAssetKey ? `SubAsset Key: ${payload.subAssetKey}` : null,
     `Target Immutable Version: ${payload.targetVersion}`,
-    `Model Route: ${route.provider} / ${route.model} (reasoningEffort=${route.options.reasoningEffort})`,
+    `Model Route: ${route.provider} / ${route.model}${routeOptionsLabel ? ` (${routeOptionsLabel})` : ""}`,
     `Required Tools: ${route.requiredTools.join(", ")}`,
     `DAG Upstream Dependencies: ${STAGE_DEPENDENCIES[payload.stageId].join(", ") || "none"}`,
     route.notes ? `Stage Constraints: ${route.notes}` : null,
+    robloxPreflightSection,
     "",
     buildStylePackPromptSection(payload.stageId, stylePack),
     "",

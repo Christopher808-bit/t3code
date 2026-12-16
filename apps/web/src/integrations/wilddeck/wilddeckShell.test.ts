@@ -1,5 +1,5 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { beforeEach, describe, expect, it } from "vite-plus/test";
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
   CANONICAL_STAGE_IDS,
@@ -23,7 +23,12 @@ import {
   getBoundStageThreadsIdMap,
   useCreatureShellStore,
 } from "./creatureShellStore";
-import { normalizeStageDispatchPayload } from "./stageDispatcher";
+import {
+  buildSmallContextStagePrompt,
+  normalizeStageDispatchPayload,
+  resolveModelSelectionFromProviders,
+  wildDeckStageDispatcher,
+} from "./stageDispatcher";
 
 function makeStages(
   overrides: Partial<Record<StageId, StageState["status"]>> = {},
@@ -78,16 +83,84 @@ describe("WildDeck thin shell", () => {
     });
   });
 
-  it("routes all 12 canonical stages uniformly to codex gpt-6.3-astra high", () => {
+  it("routes stages 00-09 to codex gpt-6.3-astra high and stages 10a-10b to antigravity gemini-4-neon high", () => {
     expect(CANONICAL_STAGE_IDS).toHaveLength(12);
-    for (const stageId of CANONICAL_STAGE_IDS) {
+    const codexStages: StageId[] = [
+      "00_brief",
+      "01_concept",
+      "02_blueprint_2d",
+      "03_master_3d",
+      "04_retopo_bake",
+      "05_rig",
+      "06_animations",
+      "07_vfx_sfx",
+      "08_card_art",
+      "09_luau_preview",
+    ];
+    for (const stageId of codexStages) {
       const route = STAGE_MODEL_MATRIX[stageId];
       expect(route.provider).toBe("codex");
       expect(route.model).toBe("gpt-6.3-astra");
-      expect(route.options.reasoningEffort).toBe("high");
+      expect(route.label).toBe("GPT 6.3 Astra · High");
+      expect(route.options).toEqual({ reasoningEffort: "high" });
     }
+
+    const antigravityStages: StageId[] = ["10a_roblox_staging", "10b_roblox_main"];
+    for (const stageId of antigravityStages) {
+      const route = STAGE_MODEL_MATRIX[stageId];
+      expect(route.provider).toBe("antigravity");
+      expect(route.model).toBe("gemini-4-neon");
+      expect(route.label).toBe("Gemini 4 Neon · High");
+      expect(route.options).toEqual({ thought_level: "high" });
+    }
+
     expect(STAGE_DEPENDENCIES["07_vfx_sfx"]).toEqual(["01_concept"]);
     expect(STAGE_DEPENDENCIES["08_card_art"]).toEqual(["05_rig"]);
+  });
+
+  it("maps ModelSelection options dynamically for codex and antigravity providers", () => {
+    const providers = [
+      {
+        driver: "codex",
+        instanceId: ProviderInstanceId.make("codex"),
+        enabled: true,
+      },
+      {
+        driver: "antigravity",
+        instanceId: ProviderInstanceId.make("acpRegistry_antigravity"),
+        enabled: true,
+      },
+    ];
+
+    const codexSelection = resolveModelSelectionFromProviders(
+      providers,
+      STAGE_MODEL_MATRIX["03_master_3d"],
+    );
+    expect(codexSelection).toEqual({
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.3-astra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    const antigravitySelection = resolveModelSelectionFromProviders(
+      providers,
+      STAGE_MODEL_MATRIX["10a_roblox_staging"],
+    );
+    expect(antigravitySelection).toEqual({
+      instanceId: ProviderInstanceId.make("acpRegistry_antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+
+    const fallbackSelection = resolveModelSelectionFromProviders(
+      [],
+      STAGE_MODEL_MATRIX["10b_roblox_main"],
+    );
+    expect(fallbackSelection).toEqual({
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
   });
 
   it("derives multi-track sidebar summaries across concurrent stages", () => {
@@ -327,5 +400,92 @@ describe("WildDeck thin shell", () => {
       parentVersionDir: `${WILDDECK_WORKSPACE_ROOT}/creatures/ember-lynx-demo/stages/06_animations/subassets/idle/versions/v001`,
       upstreamArtifactDirs: {},
     });
+  });
+
+  it("includes MANDATORY STEP 0 PREFLIGHT for 10a_roblox_staging and 10b_roblox_main prompts only", () => {
+    const stagingPrompt = buildSmallContextStagePrompt(
+      "ember-lynx-demo",
+      {
+        bridgeNonce: "nonce-10a",
+        stageId: "10a_roblox_staging",
+        targetVersion: "v001",
+      },
+      STAGE_MODEL_MATRIX["10a_roblox_staging"],
+      null,
+    );
+    expect(stagingPrompt).toContain("MANDATORY STEP 0 PREFLIGHT");
+    expect(stagingPrompt).toContain("list_roblox_studios");
+    expect(stagingPrompt).toContain(
+      "Open WildDeck_CreatureSandbox in Roblox Studio first, then re-run this stage.",
+    );
+    expect(stagingPrompt).toContain("antigravity / gemini-4-neon (thought_level=high)");
+
+    const mainPrompt = buildSmallContextStagePrompt(
+      "ember-lynx-demo",
+      {
+        bridgeNonce: "nonce-10b",
+        stageId: "10b_roblox_main",
+        targetVersion: "v001",
+      },
+      STAGE_MODEL_MATRIX["10b_roblox_main"],
+      null,
+    );
+    expect(mainPrompt).toContain("MANDATORY STEP 0 PREFLIGHT");
+    expect(mainPrompt).toContain("list_roblox_studios");
+
+    const sculptPrompt = buildSmallContextStagePrompt(
+      "ember-lynx-demo",
+      {
+        bridgeNonce: "nonce-03",
+        stageId: "03_master_3d",
+        targetVersion: "v001",
+      },
+      STAGE_MODEL_MATRIX["03_master_3d"],
+      null,
+    );
+    expect(sculptPrompt).not.toContain("MANDATORY STEP 0 PREFLIGHT");
+    expect(sculptPrompt).toContain("codex / gpt-6.3-astra (reasoningEffort=high)");
+  });
+
+  it("stops a stage cleanly, emits stopped status, and notifies daemon /stop endpoint", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const unsubscribe = wildDeckStageDispatcher.subscribeCreatureEvents(
+      "ember-lynx-demo",
+      (event) => {
+        events.push({
+          type: event.type,
+          payload: event.payload as unknown as Record<string, unknown>,
+        });
+      },
+    );
+
+    try {
+      await wildDeckStageDispatcher.stopStage(
+        "ember-lynx-demo",
+        {
+          stageId: "10a_roblox_staging",
+          reason: "user_stop",
+        },
+        "http://localhost:4317",
+      );
+
+      expect(events).toHaveLength(1);
+      expect(events[0]?.type).toBe("stage.chat.event");
+      expect(events[0]?.payload.eventKind).toBe("status");
+      expect(events[0]?.payload.status).toBe("stopped");
+      expect(events[0]?.payload.statusText).toBe("Stopped by user");
+      expect(fetchSpy).toHaveBeenCalledWith(
+        "http://localhost:4317/api/creatures/ember-lynx-demo/stages/10a_roblox_staging/stop",
+        expect.objectContaining({
+          method: "POST",
+        }),
+      );
+    } finally {
+      unsubscribe();
+      fetchSpy.mockRestore();
+    }
   });
 });

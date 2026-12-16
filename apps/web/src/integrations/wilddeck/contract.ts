@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- WildDeck integration contract keeps domain-specific model labels isolated from upstream locale catalogs. */
 const DEFAULT_CREATURE_STUDIO_PORT = 4317;
 export const WILDDECK_WORKSPACE_ROOT = "/home/christopher/Projects/WildDeck Roblox Game";
 const CREATURE_STUDIO_DIR = `${WILDDECK_WORKSPACE_ROOT}/tools/creature-studio`;
@@ -86,10 +87,13 @@ export type QaStatus = "pass" | "fail" | "pending";
 export type ReasoningEffort = "low" | "medium" | "high";
 
 export interface ModelRouteSpec {
-  provider: "codex";
-  model: "gpt-6.3-astra" | string;
+  provider: "codex" | "antigravity" | string;
+  model: string;
+  label: string;
   options: {
-    reasoningEffort: ReasoningEffort;
+    reasoningEffort?: ReasoningEffort;
+    thought_level?: ReasoningEffort;
+    [optionId: string]: string | boolean | undefined;
   };
   requiredTools: string[];
   notes?: string;
@@ -98,7 +102,15 @@ export interface ModelRouteSpec {
 const ASTRA_HIGH_BASE = {
   provider: "codex" as const,
   model: "gpt-6.3-astra" as const,
+  label: "GPT 6.3 Astra · High" as const,
   options: { reasoningEffort: "high" as const },
+};
+
+const GEMINI_NEON_HIGH_BASE = {
+  provider: "antigravity" as const,
+  model: "gemini-4-neon" as const,
+  label: "Gemini 4 Neon · High" as const,
+  options: { thought_level: "high" as const },
 };
 
 export const STAGE_MODEL_MATRIX: Record<StageId, ModelRouteSpec> = {
@@ -156,13 +168,13 @@ export const STAGE_MODEL_MATRIX: Record<StageId, ModelRouteSpec> = {
     notes: "Draft editable after 00_brief; Final QA gate requires 04, 05, 06, 07, 08 approved",
   },
   "10a_roblox_staging": {
-    ...ASTRA_HIGH_BASE,
+    ...GEMINI_NEON_HIGH_BASE,
     requiredTools: ["roblox-studio-mcp", "filesystem"],
     notes:
       "Dedicated WildDeck_CreatureSandbox (groupId=232126436), UnitTest, SceneAnalysisService, Play Solo capture",
   },
   "10b_roblox_main": {
-    ...ASTRA_HIGH_BASE,
+    ...GEMINI_NEON_HIGH_BASE,
     requiredTools: ["roblox-studio-mcp", "filesystem"],
     notes: "Clean promotion to Main WildDeck Place (zero test clutter)",
   },
@@ -492,6 +504,14 @@ export interface ThreadOpenRawPayload {
   threadId: string | null;
 }
 
+export interface StageStopPayload {
+  bridgeNonce: string;
+  stageId: StageId;
+  subAssetKey?: string;
+  threadId?: string | null;
+  reason?: string;
+}
+
 export type CreatureToHostMessage =
   | {
       source: "wilddeck-creature-studio";
@@ -504,6 +524,12 @@ export type CreatureToHostMessage =
       type: "stage.dispatch";
       creatureSlug: string;
       payload: StageDispatchPayload;
+    }
+  | {
+      source: "wilddeck-creature-studio";
+      type: "stage.stop";
+      creatureSlug: string;
+      payload: StageStopPayload;
     }
   | {
       source: "wilddeck-creature-studio";
@@ -556,7 +582,7 @@ export interface StageThreadBoundPayload {
   subAssetKey?: string;
   targetVersion: string;
   threadId: string;
-  provider: "codex";
+  provider: "codex" | "antigravity" | string;
   model: string;
   reasoningEffort: ReasoningEffort;
   boundAt: string;
@@ -572,6 +598,7 @@ export interface StageChatEventPayload {
   deltaText?: string;
   messageId?: string;
   toolName?: string;
+  status?: string;
   statusText?: string;
   errorMessage?: string;
 }

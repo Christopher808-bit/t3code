@@ -266,6 +266,11 @@ export function CreatureShellPane({ creatureSlug }: CreatureShellPaneProps) {
           break;
         }
 
+        case "stage.stop": {
+          void wildDeckStageDispatcher.stopStage(creatureSlug, msg.payload, daemonState.baseUrl);
+          break;
+        }
+
         case "stage.chat.send": {
           const fallbackThreadId =
             msg.payload.threadId ??
