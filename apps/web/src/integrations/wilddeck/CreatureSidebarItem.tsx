@@ -1,7 +1,7 @@
 /* oxlint-disable t3code/no-untranslated-copy -- WildDeck sidebar labels and tooltips are English-only domain strings. */
 import { useMatches, useNavigate } from "@tanstack/react-router";
 import { BoxIcon, PlusIcon, XIcon } from "lucide-react";
-import { memo, useEffect } from "react";
+import { memo, useEffect, useState } from "react";
 
 import { Badge } from "~/components/ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
@@ -79,6 +79,8 @@ const CreatureSidebarItem = memo(function CreatureSidebarItem({
 }: CreatureSidebarItemProps) {
   const statusInfo = STATUS_STYLE[entry.sidebarStatus] ?? STATUS_STYLE["needs-review"];
   const thumbSrc = resolveThumbnailSrc(daemonBaseUrl, entry.thumbnailUrl);
+  const [failedThumbSrc, setFailedThumbSrc] = useState<string | null>(null);
+  const showThumb = Boolean(thumbSrc) && failedThumbSrc !== thumbSrc;
 
   return (
     <div
@@ -101,8 +103,13 @@ const CreatureSidebarItem = memo(function CreatureSidebarItem({
           }
         >
           <div className="relative flex size-8 shrink-0 items-center justify-center overflow-hidden rounded border border-sidebar-border bg-muted/60 text-2xs font-semibold">
-            {thumbSrc ? (
-              <img src={thumbSrc} alt={entry.displayName} className="size-full object-cover" />
+            {showThumb && thumbSrc ? (
+              <img
+                src={thumbSrc}
+                alt={entry.displayName}
+                onError={() => setFailedThumbSrc(thumbSrc)}
+                className="size-full object-cover"
+              />
             ) : (
               <BoxIcon className="size-4 text-muted-foreground" />
             )}

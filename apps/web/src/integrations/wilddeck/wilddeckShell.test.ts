@@ -27,6 +27,7 @@ import {
 import {
   buildSmallContextStagePrompt,
   buildTurnUsagePayload,
+  extractProjectionTurnTokenUsage,
   fetchModelRouting,
   normalizeStageDispatchPayload,
   resolveModelSelectionFromProviders,
@@ -469,10 +470,26 @@ describe("WildDeck thin shell", () => {
     expect(sculptPrompt).toContain("codex / gpt-6.3-astra (reasoningEffort=high)");
   });
 
-  it("stops a stage cleanly, emits stopped status, and notifies daemon /stop endpoint", async () => {
+  it("stops a stage cleanly, suppressing duplicate statusText when daemon /stop succeeds and falling back when unreachable", async () => {
+    const hydratedStub = {
+      manifest: {
+        slug: "ember-lynx-demo",
+        displayName: "Ember Lynx",
+        createdAt: "2026-12-16T00:00:00.000Z",
+      },
+      state: {
+        currentStage: "10a_roblox_staging",
+        stages: makeStages({ "10a_roblox_staging": "ready" }),
+      },
+      stages: {},
+    };
     const fetchSpy = vi
       .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, creature: hydratedStub }), { status: 200 }),
+      )
+      .mockRejectedValueOnce(new Error("daemon offline"))
+      .mockRejectedValueOnce(new Error("daemon offline"));
     const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
     const unsubscribe = wildDeckStageDispatcher.subscribeCreatureEvents(
       "ember-lynx-demo",
@@ -498,13 +515,27 @@ describe("WildDeck thin shell", () => {
       expect(events[0]?.type).toBe("stage.chat.event");
       expect(events[0]?.payload.eventKind).toBe("status");
       expect(events[0]?.payload.status).toBe("stopped");
-      expect(events[0]?.payload.statusText).toBe("Stopped by user");
+      expect(events[0]?.payload.statusText).toBeUndefined();
       expect(fetchSpy).toHaveBeenCalledWith(
         "http://localhost:4317/api/creatures/ember-lynx-demo/stages/10a_roblox_staging/stop",
         expect.objectContaining({
           method: "POST",
         }),
       );
+
+      await wildDeckStageDispatcher.stopStage(
+        "ember-lynx-demo",
+        {
+          stageId: "10a_roblox_staging",
+          reason: "user_stop",
+        },
+        "http://localhost:4317",
+      );
+
+      expect(events).toHaveLength(2);
+      expect(events[1]?.payload.eventKind).toBe("status");
+      expect(events[1]?.payload.status).toBe("stopped");
+      expect(events[1]?.payload.statusText).toBe("Stopped by user");
     } finally {
       unsubscribe();
       fetchSpy.mockRestore();
@@ -635,5 +666,159 @@ describe("WildDeck thin shell", () => {
     expect(sessionFallback.outputTokens).toBe(0);
     expect(sessionFallback.reasoningOutputTokens).toBe(0);
     expect(sessionFallback.totalTokens).toBe(5_000);
+  });
+
+  it("scopes extractProjectionTurnTokenUsage to activeRunId without leaking prior run usage", () => {
+    const projection = {
+      thread: {
+        id: "thread-1",
+        activeProviderThreadId: "pt-1",
+      },
+      runs: [
+        { id: "run-1", status: "completed" },
+        { id: "run-2", status: "running" },
+      ],
+      attempts: [{ id: "attempt-1", runId: "run-1" }],
+      providerThreads: [
+        {
+          id: "pt-1",
+          updatedAt: "2026-12-16T00:10:00.000Z",
+          contextUsage: {
+            usedTokens: 9_999,
+            inputTokens: 9_000,
+            cachedInputTokens: 1_000,
+            outputTokens: 999,
+            reasoningOutputTokens: 100,
+          },
+        },
+      ],
+      providerTurns: [
+        {
+          id: "turn-1",
+          providerThreadId: "pt-1",
+          runAttemptId: "attempt-1",
+          startedAt: "2026-12-16T00:01:00.000Z",
+          completedAt: "2026-12-16T00:02:00.000Z",
+          tokenUsage: {
+            usedTokens: 9_999,
+            inputTokens: 9_000,
+            cachedInputTokens: 1_000,
+            outputTokens: 999,
+            reasoningOutputTokens: 100,
+            updatedAt: "2026-12-16T00:02:00.000Z",
+          },
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 9_000,
+            cachedInputTokens: 1_000,
+            outputTokens: 999,
+            reasoningTokens: 100,
+          },
+        },
+      ],
+      contextTransfers: [],
+      updatedAt: "2026-12-16T00:10:00.000Z",
+    } as unknown as Parameters<typeof extractProjectionTurnTokenUsage>[0];
+
+    expect(extractProjectionTurnTokenUsage(projection, "run-2")).toBeNull();
+    expect(extractProjectionTurnTokenUsage(projection, "run-1")).toEqual({
+      usedTokens: 9_999,
+      inputTokens: 9_000,
+      cachedInputTokens: 1_000,
+      outputTokens: 999,
+      reasoningOutputTokens: 100,
+      updatedAt: "2026-12-16T00:02:00.000Z",
+    });
+  });
+
+  it("sums multi-native-turn turnTokenUsage within one activeRunId and prefers it over tokenUsage", () => {
+    const projection = {
+      thread: {
+        id: "thread-1",
+        activeProviderThreadId: "pt-1",
+      },
+      runs: [{ id: "run-2", status: "completed" }],
+      attempts: [{ id: "attempt-2", runId: "run-2" }],
+      providerThreads: [
+        {
+          id: "pt-1",
+          updatedAt: "2026-12-16T00:20:00.000Z",
+          contextUsage: null,
+        },
+      ],
+      providerTurns: [
+        {
+          id: "turn-2a",
+          providerThreadId: "pt-1",
+          runAttemptId: "attempt-2",
+          startedAt: "2026-12-16T00:11:00.000Z",
+          completedAt: "2026-12-16T00:12:00.000Z",
+          tokenUsage: {
+            usedTokens: 50_000,
+            inputTokens: 48_000,
+            outputTokens: 2_000,
+            updatedAt: "2026-12-16T00:12:00.000Z",
+          },
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            hasSubagents: false,
+            inputTokens: 1_200,
+            cachedInputTokens: 400,
+            outputTokens: 300,
+            reasoningTokens: 50,
+          },
+        },
+        {
+          id: "turn-2b-unavailable",
+          providerThreadId: "pt-1",
+          runAttemptId: "attempt-2",
+          startedAt: "2026-12-16T00:12:30.000Z",
+          completedAt: "2026-12-16T00:12:40.000Z",
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "unavailable",
+            hasSubagents: false,
+            inputTokens: 9_999,
+            outputTokens: 9_999,
+          },
+        },
+        {
+          id: "turn-2c",
+          providerThreadId: "pt-1",
+          runAttemptId: "attempt-2",
+          startedAt: "2026-12-16T00:13:00.000Z",
+          completedAt: "2026-12-16T00:14:00.000Z",
+          tokenUsage: {
+            usedTokens: 60_000,
+            inputTokens: 57_000,
+            outputTokens: 3_000,
+            updatedAt: "2026-12-16T00:14:00.000Z",
+          },
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "partial",
+            hasSubagents: false,
+            inputTokens: 2_000,
+            cachedInputTokens: 600,
+            outputTokens: 500,
+            reasoningTokens: 120,
+          },
+        },
+      ],
+      contextTransfers: [],
+      updatedAt: "2026-12-16T00:20:00.000Z",
+    } as unknown as Parameters<typeof extractProjectionTurnTokenUsage>[0];
+
+    expect(extractProjectionTurnTokenUsage(projection, "run-2")).toEqual({
+      usedTokens: 4_000,
+      inputTokens: 3_200,
+      cachedInputTokens: 1_000,
+      outputTokens: 800,
+      reasoningOutputTokens: 170,
+      updatedAt: "2026-12-16T00:14:00.000Z",
+    });
   });
 });

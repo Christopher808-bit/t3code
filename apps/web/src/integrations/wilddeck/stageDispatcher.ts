@@ -243,7 +243,7 @@ export function buildTurnUsagePayload(input: BuildTurnUsagePayloadInput): UsageU
   };
 }
 
-interface ExtractedTurnTokenUsage {
+export interface ExtractedTurnTokenUsage {
   readonly usedTokens: number;
   readonly inputTokens: number | undefined;
   readonly cachedInputTokens: number | undefined;
@@ -252,66 +252,101 @@ interface ExtractedTurnTokenUsage {
   readonly updatedAt: string;
 }
 
-function extractProjectionTurnTokenUsage(
+export function extractProjectionTurnTokenUsage(
   projection: OrchestrationV2ThreadProjection,
+  activeRunId?: string | null,
 ): ExtractedTurnTokenUsage | null {
   const activeProviderThread = projection.providerThreads.find(
     (thread) => thread.id === projection.thread.activeProviderThreadId,
   );
   const keptTurns = keptProviderTurns(projection);
-  const tokenUsage = latestProviderTurnTokenUsage(keptTurns, projection, activeProviderThread);
-
   const matchingTurns = activeProviderThread
     ? keptTurns.filter((turn) => turn.providerThreadId === activeProviderThread.id)
     : keptTurns;
-  const latestTurnWithUsage = matchingTurns.findLast(
-    (turn) => turn.tokenUsage !== undefined || turn.turnTokenUsage !== undefined,
+
+  const hasActiveRunId = typeof activeRunId === "string" && activeRunId.length > 0;
+  let runScopedTurns = matchingTurns;
+  if (hasActiveRunId) {
+    const activeRunAttemptIds = new Set(
+      projection.attempts
+        .filter((attempt) => attempt.runId === activeRunId)
+        .map((attempt) => attempt.id),
+    );
+    runScopedTurns = matchingTurns.filter(
+      (turn) => turn.runAttemptId !== null && activeRunAttemptIds.has(turn.runAttemptId),
+    );
+    if (runScopedTurns.length === 0) {
+      return null;
+    }
+  }
+
+  const perTurnEntries = runScopedTurns.filter((turn) => {
+    const u = turn.turnTokenUsage;
+    if (!u || u.usageStatus === "unavailable") return false;
+    return (u.inputTokens ?? 0) + (u.outputTokens ?? 0) > 0;
+  });
+
+  if (perTurnEntries.length > 0) {
+    let sumInput = 0;
+    let sumCachedInput = 0;
+    let sumOutput = 0;
+    let sumReasoning = 0;
+
+    for (const turn of perTurnEntries) {
+      const u = turn.turnTokenUsage!;
+      sumInput += u.inputTokens ?? 0;
+      sumCachedInput += u.cachedInputTokens ?? 0;
+      sumOutput += u.outputTokens ?? 0;
+      sumReasoning += u.reasoningTokens ?? 0;
+    }
+
+    const latestPerTurn = perTurnEntries[perTurnEntries.length - 1]!;
+    return {
+      usedTokens: sumInput + sumOutput,
+      inputTokens: sumInput,
+      cachedInputTokens: sumCachedInput,
+      outputTokens: sumOutput,
+      reasoningOutputTokens: sumReasoning,
+      updatedAt: String(
+        latestPerTurn.completedAt ?? latestPerTurn.startedAt ?? projection.updatedAt,
+      ),
+    };
+  }
+
+  const tokenUsage = latestProviderTurnTokenUsage(
+    runScopedTurns,
+    hasActiveRunId ? null : projection,
+    hasActiveRunId ? undefined : activeProviderThread,
   );
-  const perTurn = latestTurnWithUsage?.turnTokenUsage;
 
   if (tokenUsage !== null) {
-    const inputTokens = tokenUsage.inputTokens ?? perTurn?.inputTokens;
-    const outputTokens = tokenUsage.outputTokens ?? perTurn?.outputTokens;
+    const inputTokens = tokenUsage.inputTokens;
+    const outputTokens = tokenUsage.outputTokens;
     const derivedTotal =
       tokenUsage.usedTokens > 0 ? tokenUsage.usedTokens : (inputTokens ?? 0) + (outputTokens ?? 0);
     if (derivedTotal <= 0) return null;
     return {
       usedTokens: derivedTotal,
       inputTokens: inputTokens ?? derivedTotal,
-      cachedInputTokens: tokenUsage.cachedInputTokens ?? perTurn?.cachedInputTokens,
+      cachedInputTokens: tokenUsage.cachedInputTokens,
       outputTokens,
-      reasoningOutputTokens: tokenUsage.reasoningOutputTokens ?? perTurn?.reasoningTokens,
+      reasoningOutputTokens: tokenUsage.reasoningOutputTokens,
       updatedAt: tokenUsage.updatedAt,
     };
   }
 
-  if (perTurn !== undefined) {
-    const inputTokens = perTurn.inputTokens ?? 0;
-    const outputTokens = perTurn.outputTokens ?? 0;
-    const total = inputTokens + outputTokens;
-    if (total <= 0) return null;
-    return {
-      usedTokens: total,
-      inputTokens,
-      cachedInputTokens: perTurn.cachedInputTokens,
-      outputTokens,
-      reasoningOutputTokens: perTurn.reasoningTokens,
-      updatedAt: String(
-        latestTurnWithUsage?.completedAt ?? latestTurnWithUsage?.startedAt ?? projection.updatedAt,
-      ),
-    };
-  }
-
-  const contextUsage = activeProviderThread?.contextUsage;
-  if (contextUsage && contextUsage.usedTokens > 0) {
-    return {
-      usedTokens: contextUsage.usedTokens,
-      inputTokens: contextUsage.inputTokens,
-      cachedInputTokens: contextUsage.cachedInputTokens,
-      outputTokens: contextUsage.outputTokens,
-      reasoningOutputTokens: contextUsage.reasoningOutputTokens,
-      updatedAt: String(activeProviderThread.updatedAt),
-    };
+  if (!hasActiveRunId) {
+    const contextUsage = activeProviderThread?.contextUsage;
+    if (contextUsage && contextUsage.usedTokens > 0) {
+      return {
+        usedTokens: contextUsage.usedTokens,
+        inputTokens: contextUsage.inputTokens,
+        cachedInputTokens: contextUsage.cachedInputTokens,
+        outputTokens: contextUsage.outputTokens,
+        reasoningOutputTokens: contextUsage.reasoningOutputTokens,
+        updatedAt: String(activeProviderThread.updatedAt),
+      };
+    }
   }
 
   return null;
@@ -912,20 +947,6 @@ class StageDispatcher {
       }
     }
 
-    this.emitToPane(creatureSlug, {
-      source: "t3-shell",
-      type: "stage.chat.event",
-      creatureSlug,
-      payload: {
-        stageId: payload.stageId,
-        ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
-        threadId: targetThreadId ?? "",
-        eventKind: "status",
-        status: "stopped",
-        statusText: "Stopped by user",
-      },
-    });
-
     const stopped = await stopDaemonStageBestEffort(
       daemonBaseUrl,
       creatureSlug,
@@ -933,9 +954,35 @@ class StageDispatcher {
       payload.reason ?? "user_stop",
       "Stopped by user",
     );
-    if (stopped) {
+
+    if (stopped !== null) {
+      this.emitToPane(creatureSlug, {
+        source: "t3-shell",
+        type: "stage.chat.event",
+        creatureSlug,
+        payload: {
+          stageId: payload.stageId,
+          ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+          threadId: targetThreadId ?? "",
+          eventKind: "status",
+          status: "stopped",
+        },
+      });
       syncSidebarStatusFromHydratedCreature(creatureSlug, stopped);
     } else {
+      this.emitToPane(creatureSlug, {
+        source: "t3-shell",
+        type: "stage.chat.event",
+        creatureSlug,
+        payload: {
+          stageId: payload.stageId,
+          ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
+          threadId: targetThreadId ?? "",
+          eventKind: "status",
+          status: "stopped",
+          statusText: "Stopped by user",
+        },
+      });
       const refreshed = await fetchHydratedCreatureBestEffort(daemonBaseUrl, creatureSlug);
       if (refreshed) {
         syncSidebarStatusFromHydratedCreature(creatureSlug, refreshed);
@@ -1281,7 +1328,7 @@ class StageDispatcher {
         pendingUsagePayload = null;
       }
 
-      const tokenUsage = extractProjectionTurnTokenUsage(projection);
+      const tokenUsage = extractProjectionTurnTokenUsage(projection, activeRunId);
       if (tokenUsage && tokenUsage.usedTokens > 0) {
         const usageChanged =
           tokenUsage.updatedAt !== lastReportedAt ||
