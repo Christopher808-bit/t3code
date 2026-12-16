@@ -84,19 +84,86 @@ export type StageStatus = "pending" | "ready" | "running" | "in_review" | "appro
 
 export type VersionStatus = "draft" | "in_review" | "approved" | "rejected";
 export type QaStatus = "pass" | "fail" | "pending";
-export type ReasoningEffort = "low" | "medium" | "high";
+export type ModelProvider = "codex" | "antigravity" | "claudeAgent" | (string & {});
+export type ReasoningEffort =
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra"
+  | "persistent"
+  | "ultrathink"
+  | (string & {});
 
 export interface ModelRouteSpec {
-  provider: "codex" | "antigravity" | string;
+  provider: ModelProvider;
   model: string;
   label: string;
   options: {
     reasoningEffort?: ReasoningEffort;
     thought_level?: ReasoningEffort;
+    effort?: ReasoningEffort;
     [optionId: string]: string | boolean | undefined;
   };
   requiredTools: string[];
   notes?: string;
+}
+
+export interface ModelCatalogEntry {
+  provider: ModelProvider;
+  model: string;
+  label: string;
+  optionKey: string;
+  optionValues: string[];
+  defaultOptionValue: string;
+  pricingPer1M: {
+    input: number;
+    cachedInput: number;
+    output: number;
+  };
+}
+
+export interface StageModelAssignment {
+  provider: ModelProvider;
+  model: string;
+  options: Record<string, string>;
+}
+
+export interface PipelineModelsConfig {
+  schemaVersion: 1;
+  updatedAt: string;
+  modelCatalog: ModelCatalogEntry[];
+  toolUnitCosts: {
+    nanoBananaImageUsd: number;
+    elevenLabsSfxUsd: number;
+  };
+  stages: Record<StageId, StageModelAssignment>;
+}
+
+export type UsageSource = "t3_turn" | "manual_tool" | "demo_seed";
+
+export interface UsageUpsertPayload {
+  id: string;
+  ts: string;
+  creatureSlug: string;
+  stageId: StageId;
+  versionId: string | null;
+  subAssetKey?: string;
+  threadId?: string | null;
+  provider: string;
+  model: string;
+  effortOrThought?: string;
+  source: UsageSource;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+  totalTokens: number;
+  imageGenerations?: number;
+  sfxGenerations?: number;
+  estimatedCostUsd?: number;
+  note?: string;
 }
 
 const ASTRA_HIGH_BASE = {
@@ -560,8 +627,10 @@ export interface ActiveStageRunInfo {
   subAssetKey?: string;
   targetVersion: string;
   threadId: string;
+  provider?: ModelProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
+  options?: Record<string, string | boolean>;
   startedAt: string;
 }
 
@@ -582,7 +651,7 @@ export interface StageThreadBoundPayload {
   subAssetKey?: string;
   targetVersion: string;
   threadId: string;
-  provider: "codex" | "antigravity" | string;
+  provider: ModelProvider;
   model: string;
   reasoningEffort: ReasoningEffort;
   boundAt: string;

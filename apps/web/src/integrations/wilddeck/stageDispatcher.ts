@@ -1,5 +1,9 @@
 /* oxlint-disable t3code/no-untranslated-copy -- WildDeck specialist prompts and diagnostic labels are domain-specific English payloads. */
 import {
+  keptProviderTurns,
+  latestProviderTurnTokenUsage,
+} from "@t3tools/client-runtime/state/context-window";
+import {
   findProjectByPath,
   inferProjectTitleFromPath,
 } from "@t3tools/client-runtime/state/projects";
@@ -10,6 +14,7 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   type ProjectId,
   type ThreadId,
@@ -37,6 +42,7 @@ import {
   type HydratedCreature,
   type LiveMeta,
   type ModelRouteSpec,
+  type PipelineModelsConfig,
   type ReasoningEffort,
   type StageChatSendPayload,
   type StageDispatchContextPaths,
@@ -44,6 +50,7 @@ import {
   type StageId,
   type StageStopPayload,
   type StylePack,
+  type UsageUpsertPayload,
 } from "./contract";
 import {
   getBoundStageThreadRef,
@@ -82,12 +89,249 @@ export function resolveModelSelectionFromProviders(
   };
 }
 
+function resolveRouteOptionsRecord(route: ModelRouteSpec): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (const [key, value] of Object.entries(route.options)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function resolveRouteEffortOrThought(route: ModelRouteSpec): string | undefined {
+  const preferred =
+    route.options.reasoningEffort ?? route.options.thought_level ?? route.options.effort;
+  if (typeof preferred === "string" && preferred.length > 0) {
+    return preferred;
+  }
+  for (const value of Object.values(route.options)) {
+    if (typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
 function resolveRouteReasoningEffort(route: ModelRouteSpec): ReasoningEffort {
-  const raw = route.options.reasoningEffort ?? route.options.thought_level;
-  if (raw === "low" || raw === "medium" || raw === "high") {
+  const raw = route.options.reasoningEffort ?? route.options.thought_level ?? route.options.effort;
+  if (typeof raw === "string" && raw.length > 0) {
     return raw;
   }
   return "high";
+}
+
+export async function fetchModelRouting(
+  daemonBaseUrl: string,
+): Promise<PipelineModelsConfig | null> {
+  try {
+    const res = await fetch(`${daemonBaseUrl}/api/model-routing`, {
+      signal: AbortSignal.timeout(1_500),
+    });
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Partial<PipelineModelsConfig> | null;
+    if (!raw || typeof raw !== "object" || !raw.stages || typeof raw.stages !== "object") {
+      return null;
+    }
+    return raw as PipelineModelsConfig;
+  } catch {
+    return null;
+  }
+}
+
+function inferOptionKeyForProvider(provider: string): string {
+  if (provider === "antigravity") return "thought_level";
+  if (provider === "claudeAgent") return "effort";
+  return "reasoningEffort";
+}
+
+export function resolveStageModelRoute(
+  stageId: StageId,
+  routingConfig?: PipelineModelsConfig | null,
+  modelOverride?: string,
+): ModelRouteSpec {
+  const base = STAGE_MODEL_MATRIX[stageId];
+  const configured = routingConfig?.stages?.[stageId];
+  const configuredProvider = configured?.provider ?? base.provider;
+  const trimmedOverride = modelOverride?.trim();
+  const model = trimmedOverride || configured?.model || base.model;
+
+  const catalogMatch =
+    routingConfig?.modelCatalog?.find(
+      (entry) => entry.model === model && entry.provider === configuredProvider,
+    ) ?? routingConfig?.modelCatalog?.find((entry) => entry.model === model);
+
+  if (trimmedOverride && trimmedOverride !== configured?.model) {
+    const targetProvider = catalogMatch?.provider ?? configuredProvider;
+    const optionKey = catalogMatch?.optionKey ?? inferOptionKeyForProvider(targetProvider);
+    const optionValue =
+      catalogMatch?.defaultOptionValue ??
+      configured?.options?.[optionKey] ??
+      resolveRouteEffortOrThought({ ...base, options: configured?.options ?? base.options }) ??
+      "high";
+    return {
+      ...base,
+      provider: targetProvider,
+      model,
+      label: catalogMatch?.label ?? model,
+      options: { [optionKey]: optionValue },
+    };
+  }
+
+  const options = configured?.options ? { ...configured.options } : { ...base.options };
+  return {
+    ...base,
+    provider: configuredProvider,
+    model,
+    label:
+      catalogMatch?.label ??
+      (configuredProvider === base.provider && model === base.model ? base.label : model),
+    options,
+  };
+}
+
+export interface TurnTokenUsageInput {
+  readonly usedTokens: number;
+  readonly inputTokens?: number | undefined;
+  readonly cachedInputTokens?: number | undefined;
+  readonly outputTokens?: number | undefined;
+  readonly reasoningOutputTokens?: number | undefined;
+  readonly updatedAt?: string | undefined;
+}
+
+export interface BuildTurnUsagePayloadInput {
+  readonly creatureSlug: string;
+  readonly stageId: StageId;
+  readonly versionId: string | null;
+  readonly subAssetKey?: string;
+  readonly threadId: string;
+  readonly activeRunId?: string | null;
+  readonly provider: string;
+  readonly model: string;
+  readonly effortOrThought?: string;
+  readonly tokenUsage: TurnTokenUsageInput;
+  readonly ts?: string;
+}
+
+export function buildTurnUsagePayload(input: BuildTurnUsagePayloadInput): UsageUpsertPayload {
+  const totalTokens = Math.max(0, Math.round(input.tokenUsage.usedTokens));
+  const inputTokens = Math.max(0, Math.round(input.tokenUsage.inputTokens ?? totalTokens));
+  const cachedInputTokens = Math.max(0, Math.round(input.tokenUsage.cachedInputTokens ?? 0));
+  const outputTokens = Math.max(0, Math.round(input.tokenUsage.outputTokens ?? 0));
+  const reasoningOutputTokens = Math.max(
+    0,
+    Math.round(input.tokenUsage.reasoningOutputTokens ?? 0),
+  );
+
+  return {
+    id: `run:${input.threadId}:${input.activeRunId || "session"}`,
+    ts: input.ts ?? input.tokenUsage.updatedAt ?? new Date().toISOString(),
+    creatureSlug: input.creatureSlug,
+    stageId: input.stageId,
+    versionId: input.versionId,
+    ...(input.subAssetKey ? { subAssetKey: input.subAssetKey } : {}),
+    threadId: input.threadId,
+    provider: input.provider,
+    model: input.model,
+    ...(input.effortOrThought ? { effortOrThought: input.effortOrThought } : {}),
+    source: "t3_turn",
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  };
+}
+
+interface ExtractedTurnTokenUsage {
+  readonly usedTokens: number;
+  readonly inputTokens: number | undefined;
+  readonly cachedInputTokens: number | undefined;
+  readonly outputTokens: number | undefined;
+  readonly reasoningOutputTokens: number | undefined;
+  readonly updatedAt: string;
+}
+
+function extractProjectionTurnTokenUsage(
+  projection: OrchestrationV2ThreadProjection,
+): ExtractedTurnTokenUsage | null {
+  const activeProviderThread = projection.providerThreads.find(
+    (thread) => thread.id === projection.thread.activeProviderThreadId,
+  );
+  const keptTurns = keptProviderTurns(projection);
+  const tokenUsage = latestProviderTurnTokenUsage(keptTurns, projection, activeProviderThread);
+
+  const matchingTurns = activeProviderThread
+    ? keptTurns.filter((turn) => turn.providerThreadId === activeProviderThread.id)
+    : keptTurns;
+  const latestTurnWithUsage = matchingTurns.findLast(
+    (turn) => turn.tokenUsage !== undefined || turn.turnTokenUsage !== undefined,
+  );
+  const perTurn = latestTurnWithUsage?.turnTokenUsage;
+
+  if (tokenUsage !== null) {
+    const inputTokens = tokenUsage.inputTokens ?? perTurn?.inputTokens;
+    const outputTokens = tokenUsage.outputTokens ?? perTurn?.outputTokens;
+    const derivedTotal =
+      tokenUsage.usedTokens > 0 ? tokenUsage.usedTokens : (inputTokens ?? 0) + (outputTokens ?? 0);
+    if (derivedTotal <= 0) return null;
+    return {
+      usedTokens: derivedTotal,
+      inputTokens: inputTokens ?? derivedTotal,
+      cachedInputTokens: tokenUsage.cachedInputTokens ?? perTurn?.cachedInputTokens,
+      outputTokens,
+      reasoningOutputTokens: tokenUsage.reasoningOutputTokens ?? perTurn?.reasoningTokens,
+      updatedAt: tokenUsage.updatedAt,
+    };
+  }
+
+  if (perTurn !== undefined) {
+    const inputTokens = perTurn.inputTokens ?? 0;
+    const outputTokens = perTurn.outputTokens ?? 0;
+    const total = inputTokens + outputTokens;
+    if (total <= 0) return null;
+    return {
+      usedTokens: total,
+      inputTokens,
+      cachedInputTokens: perTurn.cachedInputTokens,
+      outputTokens,
+      reasoningOutputTokens: perTurn.reasoningTokens,
+      updatedAt: String(
+        latestTurnWithUsage?.completedAt ?? latestTurnWithUsage?.startedAt ?? projection.updatedAt,
+      ),
+    };
+  }
+
+  const contextUsage = activeProviderThread?.contextUsage;
+  if (contextUsage && contextUsage.usedTokens > 0) {
+    return {
+      usedTokens: contextUsage.usedTokens,
+      inputTokens: contextUsage.inputTokens,
+      cachedInputTokens: contextUsage.cachedInputTokens,
+      outputTokens: contextUsage.outputTokens,
+      reasoningOutputTokens: contextUsage.reasoningOutputTokens,
+      updatedAt: String(activeProviderThread.updatedAt),
+    };
+  }
+
+  return null;
+}
+
+async function postUsageUpsertBestEffort(
+  daemonBaseUrl: string,
+  creatureSlug: string,
+  payload: UsageUpsertPayload,
+): Promise<void> {
+  try {
+    await fetch(`${daemonBaseUrl}/api/creatures/${encodeURIComponent(creatureSlug)}/usage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(3_000),
+    });
+  } catch {
+    // Keep turn mirroring resilient even if usage ledger endpoint is unavailable.
+  }
 }
 
 function unwrapCreatureResponse(raw: unknown): HydratedCreature | null {
@@ -380,13 +624,12 @@ class StageDispatcher {
     return results;
   }
 
-  public resolveModelRoute(stageId: StageId, override?: string): ModelRouteSpec {
-    const base = STAGE_MODEL_MATRIX[stageId];
-    if (!override) return base;
-    return {
-      ...base,
-      model: override,
-    };
+  public resolveModelRoute(
+    stageId: StageId,
+    override?: string,
+    routingConfig?: PipelineModelsConfig | null,
+  ): ModelRouteSpec {
+    return resolveStageModelRoute(stageId, routingConfig, override);
   }
 
   private emitToPane(creatureSlug: string, msg: HostEventMessage): void {
@@ -476,13 +719,19 @@ class StageDispatcher {
     daemonBaseUrl: string,
   ): Promise<{ threadId: ThreadId; environmentId: EnvironmentId }> {
     const payload = normalizeStageDispatchPayload(creatureSlug, rawPayload);
-    const route = this.resolveModelRoute(payload.stageId, payload.modelOverride);
-    const routeEffort = resolveRouteReasoningEffort(route);
     const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
     let threadId: ThreadId | null = null;
 
     try {
-      const stylePack = await this.fetchStylePack(daemonBaseUrl);
+      const [stylePack, routingConfig] = await Promise.all([
+        this.fetchStylePack(daemonBaseUrl),
+        fetchModelRouting(daemonBaseUrl),
+      ]);
+      const route = resolveStageModelRoute(payload.stageId, routingConfig, payload.modelOverride);
+      const routeEffort = resolveRouteReasoningEffort(route);
+      const routeOptions = resolveRouteOptionsRecord(route);
+      const effortOrThought = resolveRouteEffortOrThought(route);
+
       const environmentId = this.resolveTargetEnvironmentId();
       const projectId = await this.resolveWildDeckProjectId(environmentId);
       const modelSelection = this.resolveModelSelection(environmentId, route);
@@ -504,8 +753,10 @@ class StageDispatcher {
         ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
         targetVersion: payload.targetVersion,
         threadId,
+        provider: route.provider,
         model: route.model,
         reasoningEffort: routeEffort,
+        options: routeOptions,
         startedAt: createdAt,
       });
 
@@ -515,8 +766,10 @@ class StageDispatcher {
         stageId: payload.stageId,
         ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
         targetVersion: payload.targetVersion,
+        provider: route.provider,
         model: route.model,
         reasoningEffort: routeEffort,
+        options: routeOptions,
         boundAt: createdAt,
       });
 
@@ -527,7 +780,10 @@ class StageDispatcher {
         threadId,
         daemonBaseUrl,
         runKey,
+        provider: route.provider,
         model: route.model,
+        versionId: payload.targetVersion,
+        ...(effortOrThought ? { effortOrThought } : {}),
         ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
       });
 
@@ -693,10 +949,11 @@ class StageDispatcher {
     daemonBaseUrl: string,
   ): Promise<void> {
     const runKey = makeRunKey(creatureSlug, payload.stageId, payload.subAssetKey);
+    const activeRun = this.activeRuns.get(runKey);
     const bound = getBoundStageThreadRef(creatureSlug, payload.stageId, payload.subAssetKey);
     const targetThreadId =
       (payload.threadId as ThreadId | null) ??
-      (this.activeRuns.get(runKey)?.threadId as ThreadId | undefined) ??
+      (activeRun?.threadId as ThreadId | undefined) ??
       bound?.threadId ??
       null;
 
@@ -712,6 +969,22 @@ class StageDispatcher {
       throw new Error("Current T3 connection lacks orchestration operate permission.");
     }
 
+    const routingConfig = await fetchModelRouting(daemonBaseUrl);
+    const configuredRoute = resolveStageModelRoute(payload.stageId, routingConfig);
+    const boundProvider = activeRun?.provider ?? bound?.provider;
+    const boundModel = activeRun?.model ?? bound?.model;
+    const boundOptions = activeRun?.options ?? bound?.options;
+    const route: ModelRouteSpec =
+      boundProvider && boundModel
+        ? {
+            ...configuredRoute,
+            provider: boundProvider,
+            model: boundModel,
+            options: boundOptions ? { ...boundOptions } : configuredRoute.options,
+          }
+        : configuredRoute;
+    const effortOrThought = resolveRouteEffortOrThought(route);
+
     if (!this.mirrorCleanups.has(targetThreadId)) {
       this.attachThreadMirror({
         creatureSlug,
@@ -720,7 +993,10 @@ class StageDispatcher {
         threadId: targetThreadId,
         daemonBaseUrl,
         runKey,
-        model: STAGE_MODEL_MATRIX[payload.stageId].model,
+        provider: route.provider,
+        model: route.model,
+        versionId: bound?.targetVersion ?? activeRun?.targetVersion ?? null,
+        ...(effortOrThought ? { effortOrThought } : {}),
         ...(payload.subAssetKey ? { subAssetKey: payload.subAssetKey } : {}),
       });
     }
@@ -728,7 +1004,6 @@ class StageDispatcher {
     const messageId = newMessageId();
     this.suppressedBridgeMessageIds.add(messageId);
 
-    const route = this.resolveModelRoute(payload.stageId);
     const modelSelection = this.resolveModelSelection(environmentId, route);
     const result = await runAtomCommand(appAtomRegistry, threadEnvironment.startTurn, {
       environmentId,
@@ -775,7 +1050,10 @@ class StageDispatcher {
     daemonBaseUrl: string;
     runKey: RunKey;
     subAssetKey?: string;
+    provider: string;
     model: string;
+    effortOrThought?: string;
+    versionId: string | null;
   }): void {
     this.mirrorCleanups.get(opts.threadId)?.();
 
@@ -787,6 +1065,11 @@ class StageDispatcher {
     let disposed = false;
     let observedWorking = false;
     let settledCheckKey: string | null = null;
+    let lastReportedRunId: string | null = null;
+    let lastReportedAt: string | null = null;
+    let lastReportedUsedTokens = -1;
+    let lastFlushMs = 0;
+    let pendingUsagePayload: UsageUpsertPayload | null = null;
 
     const commitEntry = async (entry: ChatEntry) => {
       try {
@@ -985,6 +1268,51 @@ class StageDispatcher {
       );
       const settledAfterWorking =
         observedWorking && !anyWorking && (latestRunTerminal || anySessionSettled);
+      const turnSettled = Boolean(latestRunTerminal || settledAfterWorking);
+
+      const activeRun =
+        projection.runs.find((run) => isRunActive(run.status)) ?? projection.runs.at(-1);
+      const activeRunId = activeRun?.id ?? null;
+      if (activeRunId !== lastReportedRunId) {
+        lastReportedRunId = activeRunId;
+        lastReportedAt = null;
+        lastReportedUsedTokens = -1;
+        lastFlushMs = 0;
+        pendingUsagePayload = null;
+      }
+
+      const tokenUsage = extractProjectionTurnTokenUsage(projection);
+      if (tokenUsage && tokenUsage.usedTokens > 0) {
+        const usageChanged =
+          tokenUsage.updatedAt !== lastReportedAt ||
+          tokenUsage.usedTokens !== lastReportedUsedTokens;
+        if (usageChanged) {
+          const usagePayload = buildTurnUsagePayload({
+            creatureSlug: opts.creatureSlug,
+            stageId: opts.stageId,
+            versionId: opts.versionId,
+            ...(opts.subAssetKey ? { subAssetKey: opts.subAssetKey } : {}),
+            threadId: opts.threadId,
+            activeRunId,
+            provider: opts.provider,
+            model: opts.model,
+            ...(opts.effortOrThought ? { effortOrThought: opts.effortOrThought } : {}),
+            tokenUsage,
+          });
+          const nowMs = Date.now();
+          const throttleElapsed = nowMs - lastFlushMs >= 2_000;
+          if (turnSettled || throttleElapsed) {
+            lastReportedAt = tokenUsage.updatedAt;
+            lastReportedUsedTokens = tokenUsage.usedTokens;
+            lastFlushMs = nowMs;
+            pendingUsagePayload = null;
+            void postUsageUpsertBestEffort(opts.daemonBaseUrl, opts.creatureSlug, usagePayload);
+          } else {
+            pendingUsagePayload = usagePayload;
+          }
+        }
+      }
+
       const nextCheckKey = latestRunTerminal
         ? `run:${latestRun!.id}:${latestRun!.status}`
         : settledAfterWorking
@@ -1012,6 +1340,11 @@ class StageDispatcher {
 
     this.mirrorCleanups.set(opts.threadId, () => {
       disposed = true;
+      if (pendingUsagePayload) {
+        const flushPayload = pendingUsagePayload;
+        pendingUsagePayload = null;
+        void postUsageUpsertBestEffort(opts.daemonBaseUrl, opts.creatureSlug, flushPayload);
+      }
       unsubscribe();
       unmount();
     });

@@ -21,8 +21,10 @@ export interface BoundStageThreadRef {
   readonly stageId: StageId;
   readonly subAssetKey?: string;
   readonly targetVersion: string;
+  readonly provider?: string;
   readonly model: string;
   readonly reasoningEffort: ReasoningEffort;
+  readonly options?: Record<string, string | boolean>;
   readonly boundAt: string;
 }
 

@@ -9,6 +9,7 @@ import {
   deriveMultiTrackSidebarStatus,
   type CreatureSummary,
   type HydratedCreature,
+  type PipelineModelsConfig,
   type StageId,
   type StageState,
 } from "./contract";
@@ -25,8 +26,11 @@ import {
 } from "./creatureShellStore";
 import {
   buildSmallContextStagePrompt,
+  buildTurnUsagePayload,
+  fetchModelRouting,
   normalizeStageDispatchPayload,
   resolveModelSelectionFromProviders,
+  resolveStageModelRoute,
   wildDeckStageDispatcher,
 } from "./stageDispatcher";
 
@@ -118,7 +122,7 @@ describe("WildDeck thin shell", () => {
     expect(STAGE_DEPENDENCIES["08_card_art"]).toEqual(["05_rig"]);
   });
 
-  it("maps ModelSelection options dynamically for codex and antigravity providers", () => {
+  it("maps ModelSelection options dynamically across codex, antigravity, and claudeAgent providers", () => {
     const providers = [
       {
         driver: "codex",
@@ -128,6 +132,11 @@ describe("WildDeck thin shell", () => {
       {
         driver: "antigravity",
         instanceId: ProviderInstanceId.make("acpRegistry_antigravity"),
+        enabled: true,
+      },
+      {
+        driver: "claudeAgent",
+        instanceId: ProviderInstanceId.make("claudeAgent"),
         enabled: true,
       },
     ];
@@ -150,6 +159,19 @@ describe("WildDeck thin shell", () => {
       instanceId: ProviderInstanceId.make("acpRegistry_antigravity"),
       model: "gemini-4-neon",
       options: [{ id: "thought_level", value: "high" }],
+    });
+
+    const claudeSelection = resolveModelSelectionFromProviders(providers, {
+      provider: "claudeAgent",
+      model: "claude-opus-5-5",
+      label: "Claude Opus 5.5",
+      options: { effort: "high" },
+      requiredTools: ["blender-5.3.1"],
+    });
+    expect(claudeSelection).toEqual({
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-opus-5-5",
+      options: [{ id: "effort", value: "high" }],
     });
 
     const fallbackSelection = resolveModelSelectionFromProviders(
@@ -487,5 +509,131 @@ describe("WildDeck thin shell", () => {
       unsubscribe();
       fetchSpy.mockRestore();
     }
+  });
+
+  it("loads live model routing overrides via fetchModelRouting with graceful fallback", async () => {
+    const stages = {} as PipelineModelsConfig["stages"];
+    for (const sid of CANONICAL_STAGE_IDS) {
+      stages[sid] = {
+        provider: STAGE_MODEL_MATRIX[sid].provider,
+        model: STAGE_MODEL_MATRIX[sid].model,
+        options: {
+          ...(STAGE_MODEL_MATRIX[sid].options.reasoningEffort
+            ? { reasoningEffort: STAGE_MODEL_MATRIX[sid].options.reasoningEffort }
+            : {}),
+          ...(STAGE_MODEL_MATRIX[sid].options.thought_level
+            ? { thought_level: STAGE_MODEL_MATRIX[sid].options.thought_level }
+            : {}),
+        },
+      };
+    }
+    stages["03_master_3d"] = {
+      provider: "claudeAgent",
+      model: "claude-opus-5-5",
+      options: { effort: "high" },
+    };
+
+    const config: PipelineModelsConfig = {
+      schemaVersion: 1,
+      updatedAt: "2026-12-16T00:00:00.000Z",
+      modelCatalog: [
+        {
+          provider: "claudeAgent",
+          model: "claude-opus-5-5",
+          label: "Claude Opus 5.5",
+          optionKey: "effort",
+          optionValues: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
+          defaultOptionValue: "high",
+          pricingPer1M: { input: 5.0, cachedInput: 0.5, output: 25.0 },
+        },
+      ],
+      toolUnitCosts: { nanoBananaImageUsd: 0.04, elevenLabsSfxUsd: 0.02 },
+      stages,
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(config), { status: 200 }))
+      .mockRejectedValueOnce(new Error("offline"));
+
+    try {
+      const loaded = await fetchModelRouting("http://localhost:4317");
+      expect(loaded?.stages["03_master_3d"]?.model).toBe("claude-opus-5-5");
+
+      const liveRoute = resolveStageModelRoute("03_master_3d", loaded);
+      expect(liveRoute.provider).toBe("claudeAgent");
+      expect(liveRoute.model).toBe("claude-opus-5-5");
+      expect(liveRoute.label).toBe("Claude Opus 5.5");
+      expect(liveRoute.options).toEqual({ effort: "high" });
+
+      const offlineLoaded = await fetchModelRouting("http://localhost:4317");
+      expect(offlineLoaded).toBeNull();
+      const fallbackRoute = resolveStageModelRoute("03_master_3d", offlineLoaded);
+      expect(fallbackRoute.provider).toBe("codex");
+      expect(fallbackRoute.model).toBe("gpt-6.3-astra");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("builds stable dedupe usage payloads for streamed T3 turn token usage", () => {
+    const payload = buildTurnUsagePayload({
+      creatureSlug: "ember-lynx-demo",
+      stageId: "03_master_3d",
+      versionId: "v002",
+      subAssetKey: "idle",
+      threadId: "thread-abc",
+      activeRunId: "run-42",
+      provider: "claudeAgent",
+      model: "claude-opus-5-5",
+      effortOrThought: "ultrathink",
+      tokenUsage: {
+        usedTokens: 12_500,
+        inputTokens: 10_000,
+        cachedInputTokens: 4_000,
+        outputTokens: 2_500,
+        reasoningOutputTokens: 800,
+        updatedAt: "2026-12-16T00:10:00.000Z",
+      },
+    });
+
+    expect(payload).toEqual({
+      id: "run:thread-abc:run-42",
+      ts: "2026-12-16T00:10:00.000Z",
+      creatureSlug: "ember-lynx-demo",
+      stageId: "03_master_3d",
+      versionId: "v002",
+      subAssetKey: "idle",
+      threadId: "thread-abc",
+      provider: "claudeAgent",
+      model: "claude-opus-5-5",
+      effortOrThought: "ultrathink",
+      source: "t3_turn",
+      inputTokens: 10_000,
+      cachedInputTokens: 4_000,
+      outputTokens: 2_500,
+      reasoningOutputTokens: 800,
+      totalTokens: 12_500,
+    });
+
+    const sessionFallback = buildTurnUsagePayload({
+      creatureSlug: "ember-lynx-demo",
+      stageId: "10a_roblox_staging",
+      versionId: null,
+      threadId: "thread-xyz",
+      activeRunId: null,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      tokenUsage: {
+        usedTokens: 5_000,
+        updatedAt: "2026-12-16T00:15:00.000Z",
+      },
+    });
+    expect(sessionFallback.id).toBe("run:thread-xyz:session");
+    expect(sessionFallback.inputTokens).toBe(5_000);
+    expect(sessionFallback.cachedInputTokens).toBe(0);
+    expect(sessionFallback.outputTokens).toBe(0);
+    expect(sessionFallback.reasoningOutputTokens).toBe(0);
+    expect(sessionFallback.totalTokens).toBe(5_000);
   });
 });
